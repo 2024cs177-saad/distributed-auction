@@ -1,0 +1,16 @@
+syntax = "proto3";
+package auction.heartbeat_demo;
+
+// A local exercise only. The team consensus service will own AppendEntries.
+service DemoNode {
+  rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesReply);
+}
+
+message AppendEntriesRequest {
+  string leader_id = 1;
+  uint64 term = 2;
+  repeated bytes entries = 3;  // Always empty in this heartbeat exercise.
+}
+message AppendEntriesReply {
+  bool accepted = 1;
+}
