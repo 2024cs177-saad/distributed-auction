@@ -218,3 +218,21 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Distributed auction generated code and local state
+/proto/*_pb2.py
+/proto/*_pb2_grpc.py
+/runtime/
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm
+.env.*
+!.env.example
+/.idea/
+/.vscode/

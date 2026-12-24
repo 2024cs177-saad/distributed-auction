@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package auction.v1;
+
+service AuctionService {
+  // Propose a new auction. Identical request IDs and payloads are retryable.
+  rpc CreateAuction(CreateRequest) returns (ClientResult);
+  // Propose a bid in whole Sri Lankan rupees.
+  rpc PlaceBid(BidRequest) returns (ClientResult);
+  // Return an authoritative auction snapshot after a safe read barrier.
+  rpc GetAuction(AuctionQuery) returns (ClientResult);
+  // Propose irreversible closure of an auction.
+  rpc CloseAuction(CloseRequest) returns (ClientResult);
+  // Return the closed auction and winner, or STILL_OPEN / NO_BIDS.
+  rpc GetWinner(AuctionQuery) returns (ClientResult);
+  // Report local diagnostics only; no quorum or fresh leader is implied.
+  rpc GetNodeStatus(StatusQuery) returns (NodeStatus);
+}
+
+message CreateRequest {
+  string request_id = 1; // Globally unique mutation ID, unchanged on retry.
+  string auction_id = 2;
+  string item_name = 3;
+  int64 starting_price_lkr = 4; // Must be positive.
+}
+
+message BidRequest {
+  string request_id = 1; // Globally unique mutation ID, unchanged on retry.
+  string auction_id = 2;
+  string bidder_id = 3;
+  int64 amount_lkr = 4; // Must be positive.
+}
+
+message CloseRequest {
+  string request_id = 1; // Globally unique mutation ID, unchanged on retry.
+  string auction_id = 2;
+}
+
+message AuctionQuery {
+  string auction_id = 1;
+}
+
+message StatusQuery {}
+
+enum NodeRole {
+  NODE_ROLE_UNSPECIFIED = 0;
+  NODE_ROLE_FOLLOWER = 1;
+  NODE_ROLE_CANDIDATE = 2;
+  NODE_ROLE_LEADER = 3;
+}
+
+enum AuctionStatus {
+  AUCTION_STATUS_UNSPECIFIED = 0;
+  AUCTION_STATUS_OPEN = 1;
+  AUCTION_STATUS_CLOSED = 2;
+}
+
+enum ResultCode {
+  RESULT_CODE_UNSPECIFIED = 0;
+  RESULT_CODE_OK = 1;
+  RESULT_CODE_INVALID_INPUT = 2;
+  RESULT_CODE_ALREADY_EXISTS = 3;
+  RESULT_CODE_NOT_FOUND = 4;
+  RESULT_CODE_BID_TOO_LOW = 5;
+  RESULT_CODE_AUCTION_CLOSED = 6;
+  RESULT_CODE_STILL_OPEN = 7;
+  RESULT_CODE_NO_BIDS = 8;
+  RESULT_CODE_ID_CONFLICT = 9;
+  RESULT_CODE_NOT_LEADER = 10;
+  RESULT_CODE_NO_QUORUM = 11;
+  RESULT_CODE_RETRY = 12;
+}
+
+message Auction {
+  string auction_id = 1;
+  string item_name = 2;
+  int64 starting_price_lkr = 3;
+  AuctionStatus status = 4;
+  // Both fields are present after the first accepted bid, otherwise both absent.
+  optional int64 highest_bid_lkr = 5;
+  optional string highest_bidder_id = 6;
+}
+
+message ClientResult {
+  ResultCode code = 1;
+  optional string request_id = 2; // Mutation only, if known.
+  Auction auction = 3; // Message presence distinguishes no snapshot from a snapshot.
+  // Original applied outcome index for mutations; snapshot applied index for reads.
+  optional uint64 committed_log_index = 4;
+  optional string known_leader_id = 5; // Advisory redirect, absent when unknown.
+  string message = 6; // Human-readable detail; clients branch on code.
+}
+
+message NodeStatus {
+  string node_id = 1;
+  NodeRole role = 2;
+  uint64 current_term = 3;
+  optional string known_leader_id = 4;
+  optional string voted_for = 5;
+  uint64 last_log_index = 6; // Zero denotes an empty log.
+  uint64 last_log_term = 7;
+  uint64 commit_index = 8;
+  uint64 last_applied = 9;
+  uint64 logical_clock = 10;
+  repeated string suspected_peers = 11; // Local suspicion, not a membership change.
+}
