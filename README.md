@@ -4,15 +4,17 @@ University of Colombo School of Computing (UCSC) · SCS2314 — Middleware Archi
 
 This academic project designs a fault-tolerant auction for concurrent clients. Clients will create an auction, place bids in integer Sri Lankan rupees, fetch an auction, close it manually, find the winner, and inspect a node's local status.
 
+The bid contract identifies bidders by a full UUID generated once per client profile and reused across sessions. A user-selected display name can be shared by different bidders. The planned CLI presents winners as `Winner: Bob (A82F91BC...)`; the short prefix is for display only. See [bidder identity and winner display](docs/INTERFACES.md#bidder-identity-and-winner-display).
+
 **Current status: Phase 1 foundation.** The protobuf schemas, Python interfaces, example configurations, and contract tests are present. The auction, consensus, storage, clients, and deployment are not operational.
 
 The design uses one Python process per replica, unary gRPC/protobuf, a custom Raft-style replicated state machine, SQLite per node, and Lamport clocks for tracing. A three-node cluster needs two nodes for a majority; the recommended five-node demonstration needs three. Docker Compose is planned alongside native Python processes. The five planned fault demonstrations cover leader crash during writes, partitions and healing, clock skew, follower restart, and conflicting bids.
 
 | Member | Responsibility |
 | --- | --- |
-| Saad | Replication, consistency, persistence, auction logic, and technical coordination |
+| Saad | Replication, consistency, persistence, auction logic, bidder validation and winner results, and technical coordination |
 | Zayyan | Consensus, peer RPCs, and server wiring |
-| Hashim | Time and ordering, CLI, concurrent client, and observations |
+| Hashim | Time and ordering, CLI, client profiles and winner display, concurrent client, and observations |
 | Dishandanth | Failure monitoring, fault injection, configuration, and deployment |
 
 ## Set up and validate

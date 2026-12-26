@@ -10,7 +10,7 @@ Source of truth: [auction.proto](../proto/auction.proto), [cluster.proto](../pro
 | Saad / clients | `PlaceBid` | `BidRequest` → `ClientResult` | Apply the bid in log order only if the auction is open and the bid meets the price rule. |
 | Saad / clients | `GetAuction` | `AuctionQuery` → `ClientResult` | Barrier then atomic snapshot; return `NOT_FOUND` for a missing auction. |
 | Saad / clients | `CloseAuction` | `CloseRequest` → `ClientResult` | Close once, including without bids; never reopen. |
-| Saad / clients | `GetWinner` | `AuctionQuery` → `ClientResult` | Barrier then atomic snapshot. `NOT_FOUND` if missing, `STILL_OPEN` if open, `NO_BIDS` if closed without bids, otherwise `OK` with winner in `auction.highest_bidder_id` and final amount in `auction.highest_bid_lkr`. |
+| Saad / clients | `GetWinner` | `AuctionQuery` → `ClientResult` | Barrier then atomic snapshot. `NOT_FOUND` if missing, `STILL_OPEN` if open, `NO_BIDS` if closed without bids, otherwise `OK` with the winning UUID, display name, and amount in `auction.highest_bidder_id`, `auction.highest_bidder_name`, and `auction.highest_bid_lkr`. |
 | Saad / clients and operator | `GetNodeStatus` | `StatusQuery` → `NodeStatus` | Local inspection on any healthy node; no quorum. Reports current role/term, optional leader/vote, log and apply progress, logical clock and suspicion. |
 | Zayyan / candidate via transport | `RequestVote` | `RequestVoteRequest` → `RequestVoteResponse` | Term, candidate ID, last index/term, and RPC clock. Return current term, vote decision and response clock; persist any term/vote change before responding. |
 | Zayyan / leader via transport | `AppendEntries` | `AppendEntriesRequest` → `AppendEntriesResponse` | Term, leader ID, previous index/term, contiguous entries, leader commit and RPC clock. Return current term, success, optional matched index and response clock. No entries means heartbeat. |
@@ -20,7 +20,7 @@ RPC messages and enums use the versioned `auction.v1` and `auction.cluster.v1` p
 | Request | Named fields and wire types |
 | --- | --- |
 | `CreateRequest` | `request_id`, `auction_id`, `item_name`: string; `starting_price_lkr`: int64 |
-| `BidRequest` | `request_id`, `auction_id`, `bidder_id`: string; `amount_lkr`: int64 |
+| `BidRequest` | `request_id`, `auction_id`, `bidder_id`: string; `amount_lkr`: int64; `bidder_name`: optional string on the wire, required for new bids |
 | `CloseRequest` | `request_id`, `auction_id`: string |
 | `AuctionQuery` | `auction_id`: string |
 | `StatusQuery` | No fields |
@@ -29,14 +29,28 @@ RPC messages and enums use the versioned `auction.v1` and `auction.cluster.v1` p
 
 ### Auction commands, results and retries
 
-- Validate shape before proposing: nonempty request and auction IDs, nonempty item name for create and bidder ID for bid, positive integer amount. Treat IDs and strings as exact values, not trimmed or case-folded keys. Return `INVALID_INPUT` for malformed input, without reserving its ID. Read queries require a nonempty auction ID.
-- For a well-formed committed mutation, resolve request identity first. The recorded kind and all defined payload fields form the identity; log term/index, gRPC metadata, unknown protobuf fields and clocks do not. Identical retries return the original result (including original index, message and snapshot); a different command for the same request ID yields `ID_CONFLICT` without modifying the first record. Only the first outcome is recorded under a request ID; record the result for each applied mutation's log index even on duplicate/conflict.
+- Validate shape before proposing: nonempty request and auction IDs, nonempty item name for create, valid bidder UUID and nonblank display name for bid, and positive integer amounts. Compare request and auction IDs as exact strings. Return `INVALID_INPUT` for malformed input, without reserving its request ID. Read queries require a nonempty auction ID.
+- For a well-formed committed mutation, resolve request identity first. The recorded kind and all defined payload fields (including `bidder_name` for bids) form the identity; log term/index, gRPC metadata, unknown protobuf fields and clocks do not. Identical retries return the original result (including original index, message and snapshot); a different payload under the same request ID yields `ID_CONFLICT` without modifying the first record. Only the first outcome is recorded under a request ID; record the result for each applied mutation's log index even on duplicate/conflict.
 - For new requests: create returns `ALREADY_EXISTS` if the ID exists. Bid and close return `NOT_FOUND` if missing and `AUCTION_CLOSED` if already closed. An open auction accepts a first bid at or above the starting price, then only strictly higher bids; lower or equal subsequent bids return `BID_TOO_LOW`. Closure is explicit and permanent. A bidless close succeeds but the closed auction has no winner. Persist final deterministic results for both accepted and rejected commands; snapshots on successful mutations capture post-apply state, and final rejection responses need not expose a snapshot.
-- Final mutation replies carry the request ID and outcome index, never a live leader hint in their stored result. Authoritative read results carry the captured applied index (including absence); unless missing, reads include the relevant snapshot. Highest bid and bidder are both present after acceptance of a bid and both absent otherwise.
+- Final mutation replies carry the request ID and outcome index, never a live leader hint in their stored result. Authoritative read results carry the captured applied index (including absence); unless missing, reads include the relevant snapshot. No-bid snapshots omit all three highest-bid fields; a newly accepted bid sets all three together.
 - `NOT_LEADER` can include an advisory known leader ID; it may be absent or outdated. `NO_QUORUM` means the handler did not obtain majority confirmation within its budget, not that the entry can never commit. `RETRY` covers transient uncertainty such as a leadership change while waiting. gRPC `UNAVAILABLE` can be transient; `DEADLINE_EXCEEDED` or a lost response can leave an unknown outcome. The application result codes are distinct from gRPC status codes. `*_UNSPECIFIED` is not a valid emitted outcome.
 - Use bounded attempts and an overall deadline, with delay/backoff as budget permits. Do not cycle indefinitely on hints, keep the same request ID and payload after uncertain outcomes, and never turn uncertainty into a brand-new write by changing its ID. The server need not cancel a proposal that has reached the log when the client stops waiting.
 
 **Worked example (not an executed test):** `r1` creates A001, Laptop, starting at LKR 50,000. `r2` records Alice's LKR 55,000 bid; `r3` records Bob's LKR 60,000 bid. A new request bidding LKR 60,000 after Bob receives `BID_TOO_LOW`. `r4` closes A001. `GetWinner(A001)` now returns `OK` with Bob and LKR 60,000. A retry of `r2` still returns the stored Alice result; changing the amount under `r2` returns `ID_CONFLICT`.
+
+### Bidder identity and winner display
+
+Each client profile generates a UUID once, persists it locally, and reuses it across sessions. Send the full UUID in standard hyphenated form as `bidder_id` and the user's chosen display name as `bidder_name`. Different profiles may use identical names. Compare identities by the complete UUID; the name is presentation data, not proof of identity. Retries must preserve the original request ID, auction ID, bidder UUID, display name, and amount exactly, even if the profile name has since changed.
+
+An accepted bid atomically replaces the highest amount, UUID, and display name with the values from that bid. A rejected bid leaves all three unchanged. The name is the one supplied when the winning bid was accepted, not a lookup of the profile's current name. No authentication, registration, passwords, NIC numbers, birthdays, or users table are part of this design.
+
+For a successful winner response, the CLI displays `Winner: Bob (A82F91BC...)`. Take the first eight hexadecimal characters of the winner's UUID in uppercase, followed by three dots. Use the full UUID for comparisons and database keys, never the displayed prefix.
+
+### Compatibility with older messages
+
+- **Protobuf wire compatibility:** `BidRequest.bidder_name` (field 5) and `Auction.highest_bidder_name` (field 7) are additive optional strings. Current readers can decode older bytes and detect field absence. Older readers can read known fields in newer messages, ignoring the new fields. This also applies to bids inside log entries and snapshots inside client results.
+- **Application validation:** A new bid submitted by an older client without a name, or with an invalid UUID or blank name, returns `INVALID_INPUT` before proposal. Wire compatibility does not make that request valid. During replay, already-committed legacy bids are not revalidated as new submissions: preserve their recorded ID, outcome, and absent name without guessing a name or assigning a new UUID. Upgrade all replicas before admitting named bids so state application and deduplication agree across nodes.
+- **Legacy read snapshots:** An old winning bid can have an amount and ID but no name. Keep the missing name absent rather than treating it as an empty name or as `NO_BIDS`. For a legacy winner with a valid UUID, the CLI can show `Winner: Unknown bidder (A82F91BC...)`. If the old ID is not a UUID, show the original identifier labelled as a legacy ID instead of abbreviating it as a UUID. The next accepted new bid replaces all three highest-bid fields.
 
 ## In-process contracts
 

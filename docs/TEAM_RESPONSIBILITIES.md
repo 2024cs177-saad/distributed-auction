@@ -9,6 +9,8 @@
 
 All four members independently implement, test and explain their work. Saad coordinates shared contracts and integration into `dev`; Zayyan wires the interfaces and validates startup; Hashim provides the workload/observations; Dishandanth supplies reproducible deployment and fault controls. Zayyan determines whether a message authorizes a timer reset; Dishandanth measures deadlines and contacts but does not change roles. Zayyan decides quorum/commit and what to retransmit; Saad owns local durable reconciliation and application. Existing standalone heartbeat demo work belongs to Dishandanth and will be adapted separately; it is not an additional integrated cluster RPC.
 
+Hashim owns client profile creation, UUID generation and local persistence, display name input, and CLI winner presentation. Saad owns server-side UUID and name validation, including the name in duplicate payload comparison, deterministic and atomic persistence of the highest bid's amount, UUID and name, and returning that winner information in the auction snapshot.
+
 | Owner | Implementation and individual definition of done | Preserve as evidence |
 | --- | --- | --- |
 | Saad | Durable hard state, log/commit/apply transactions, restart replay, deduplication and safe auction service. Test duplicate IDs/conflicts, transaction rollback, non-overwrite of committed prefixes, crash between commit/apply, bid/close races, and absence of unsafe reads. | Client outcomes with IDs, committed/applied state comparisons, restart/transaction test results, and read-barrier latency. |
