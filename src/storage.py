@@ -5,10 +5,11 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
 
-from src.contracts import StorageError
+from src.contracts import HardState, StorageError
 
 SCHEMA_VERSION = 1
 _MAX_TIMEOUT_SECONDS = (2**31 - 1) / 1000  # SQLite's busy timeout is an int in ms.
+_MAX_TERM = 2**63 - 1  # SQLite INTEGER is signed, even though wire terms are uint64.
 
 _TABLES = {
     "hard_state": """
@@ -133,6 +134,57 @@ class SQLiteStorage:
             storage._validate_existing(connection)
         return storage
 
+    def load_hard_state(self) -> HardState:
+        """Read the durable term and vote together; never seed a missing row."""
+        with self._connection() as connection:
+            return self._read_hard_state(connection)
+
+    def save_hard_state(self, state: HardState) -> None:
+        """Persist a valid term/vote transition before returning."""
+        with self._connection() as connection, connection:
+            # Acquire the writer lock before reading the vote another writer may set.
+            connection.execute("BEGIN IMMEDIATE")
+            current = self._read_hard_state(connection)
+            self._validate_hard_state(state)
+            if state.term < current.term:
+                raise ValueError("Current term cannot decrease")
+            if (
+                state.term == current.term
+                and current.voted_for is not None
+                and state.voted_for != current.voted_for
+            ):
+                raise ValueError("Cannot change or clear a cast vote in the same term")
+
+            connection.execute(
+                "UPDATE hard_state SET current_term = ?, voted_for = ? WHERE id = 1",
+                (state.term, state.voted_for),
+            )
+
+    def _read_hard_state(self, connection: sqlite3.Connection) -> HardState:
+        rows = connection.execute("SELECT id, current_term, voted_for FROM hard_state").fetchmany(2)
+        if len(rows) != 1 or rows[0][0] != 1:
+            raise StorageError(f"Missing or invalid hard_state singleton in {self._path}")
+
+        _, term, voted_for = rows[0]
+        state = HardState(term, voted_for)
+        try:
+            self._validate_hard_state(state)
+        except ValueError as exc:
+            raise StorageError(f"Invalid term or vote in {self._path}: {exc}") from exc
+        return state
+
+    @staticmethod
+    def _validate_hard_state(state: HardState) -> None:
+        if isinstance(state.term, bool) or not isinstance(state.term, int):
+            raise ValueError("Term must be an integer")
+        if not 0 <= state.term <= _MAX_TERM:
+            raise ValueError(f"Term must be between 0 and {_MAX_TERM}")
+        if state.voted_for is not None:
+            if not isinstance(state.voted_for, str) or not state.voted_for.strip():
+                raise ValueError("Vote must be a nonblank candidate ID")
+            if state.term == 0:
+                raise ValueError("Term zero cannot contain a vote")
+
     @staticmethod
     def _require_strict_support() -> None:
         if sqlite3.sqlite_version_info < (3, 37, 0):
@@ -189,16 +241,7 @@ class SQLiteStorage:
             if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise StorageError(f"Foreign key check failed for {self._path}")
 
-            hard_state = connection.execute(
-                "SELECT id, current_term, voted_for FROM hard_state"
-            ).fetchmany(2)
-            if len(hard_state) != 1 or hard_state[0][0] != 1:
-                raise StorageError(f"Missing or invalid hard_state singleton in {self._path}")
-            _, term, voted_for = hard_state[0]
-            if not isinstance(term, int) or term < 0 or (
-                voted_for is not None and (term == 0 or not isinstance(voted_for, str) or not voted_for)
-            ):
-                raise StorageError(f"Invalid term or vote in {self._path}")
+            self._read_hard_state(connection)
 
             progress = connection.execute(
                 "SELECT id, commit_index, last_applied FROM replication_progress"
