@@ -27,8 +27,9 @@ message CreateRequest {
 message BidRequest {
   string request_id = 1; // Globally unique mutation ID, unchanged on retry.
   string auction_id = 2;
-  string bidder_id = 3;
+  string bidder_id = 3; // Full client profile UUID.
   int64 amount_lkr = 4; // Must be positive.
+  optional string bidder_name = 5; // Required for new bids; may be absent on older messages.
 }
 
 message CloseRequest {
@@ -76,9 +77,11 @@ message Auction {
   string item_name = 2;
   int64 starting_price_lkr = 3;
   AuctionStatus status = 4;
-  // Both fields are present after the first accepted bid, otherwise both absent.
+  // All three are absent before the first accepted bid and set together on acceptance.
+  // An older snapshot may have a bid and bidder ID but no bidder name.
   optional int64 highest_bid_lkr = 5;
   optional string highest_bidder_id = 6;
+  optional string highest_bidder_name = 7;
 }
 
 message ClientResult {

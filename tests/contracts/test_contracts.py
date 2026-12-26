@@ -19,6 +19,8 @@ from proto import cluster_pb2_grpc as cluster_grpc
 from src import contracts
 
 ROOT = Path(__file__).resolve().parents[2]
+ALICE_UUID = "3bb96a2e-7f74-4d00-9d5e-d783500016b7"
+BOB_UUID = "a82f91bc-87e6-4b86-9244-d2d2eab00948"
 
 
 def test_clean_generation_is_repeatable_and_cwd_independent(tmp_path: Path) -> None:
@@ -112,12 +114,46 @@ def test_rpc_names_and_unary_type_mappings(descriptor, service_name, qualified_n
         auction.CreateRequest(
             request_id="r1", auction_id="A001", item_name="Laptop", starting_price_lkr=50_000
         ),
-        auction.BidRequest(request_id="r2", auction_id="A001", bidder_id="Alice", amount_lkr=55_000),
+        auction.BidRequest(
+            request_id="r2", auction_id="A001", bidder_id=ALICE_UUID,
+            amount_lkr=55_000, bidder_name="Alice",
+        ),
         auction.CloseRequest(request_id="r4", auction_id="A001"),
     ],
 )
 def test_mutation_round_trip(command) -> None:
     assert type(command).FromString(command.SerializeToString()) == command
+
+
+@pytest.mark.parametrize(
+    ("message", "name", "number"),
+    [
+        (auction.BidRequest, "bidder_name", 5),
+        (auction.Auction, "highest_bidder_name", 7),
+    ],
+)
+def test_bidder_name_fields_are_optional_strings(message, name: str, number: int) -> None:
+    field = message.DESCRIPTOR.fields_by_name[name]
+    assert field.number == number
+    assert field.type == field.TYPE_STRING
+    assert field.has_presence
+    assert not message().HasField(name)
+    assert message(**{name: ""}).HasField(name)  # Presence does not imply valid input.
+
+
+def test_same_display_name_preserves_distinct_bidder_ids() -> None:
+    first = auction.BidRequest(
+        request_id="r2", auction_id="A001", bidder_id=ALICE_UUID,
+        amount_lkr=55_000, bidder_name="Bob",
+    )
+    second = auction.BidRequest(
+        request_id="r3", auction_id="A001", bidder_id=BOB_UUID,
+        amount_lkr=60_000, bidder_name="Bob",
+    )
+    decoded_first = auction.BidRequest.FromString(first.SerializeToString())
+    decoded_second = auction.BidRequest.FromString(second.SerializeToString())
+    assert decoded_first.bidder_name == decoded_second.bidder_name == "Bob"
+    assert (decoded_first.bidder_id, decoded_second.bidder_id) == (ALICE_UUID, BOB_UUID)
 
 
 def test_command_oneof_presence_and_replacement() -> None:
@@ -167,7 +203,10 @@ def test_append_entries_batch() -> None:
         cluster.LogEntry(log_index=2, term=2, logical_clock=3, no_op=cluster.NoOp()),
         cluster.LogEntry(
             log_index=3, term=2, logical_clock=6,
-            bid=auction.BidRequest(request_id="r2", auction_id="A001", bidder_id="Alice", amount_lkr=55_000),
+            bid=auction.BidRequest(
+                request_id="r2", auction_id="A001", bidder_id=ALICE_UUID,
+                amount_lkr=55_000, bidder_name="Alice",
+            ),
         ),
     ]
     append = cluster.AppendEntriesRequest(
@@ -177,21 +216,65 @@ def test_append_entries_batch() -> None:
     decoded = cluster.AppendEntriesRequest.FromString(append.SerializeToString())
     assert list(decoded.entries) == batch
     assert decoded.entries[0].logical_clock != decoded.logical_clock
+    assert decoded.entries[1].WhichOneof("command") == "bid"
+    assert decoded.entries[1].bid.bidder_name == "Alice"
 
 
 def test_auction_and_result_optional_presence() -> None:
     snapshot = auction.Auction(auction_id="A001", status=auction.AUCTION_STATUS_OPEN)
     assert not snapshot.HasField("highest_bid_lkr")
     assert not snapshot.HasField("highest_bidder_id")
+    assert not snapshot.HasField("highest_bidder_name")
     snapshot.highest_bid_lkr = 0  # Wire presence is independent of business validity.
-    snapshot.highest_bidder_id = "Alice"
+    snapshot.highest_bidder_id = ALICE_UUID
+    snapshot.highest_bidder_name = "Alice"
     decoded = auction.Auction.FromString(snapshot.SerializeToString())
     assert decoded.HasField("highest_bid_lkr")
     assert decoded.highest_bid_lkr == 0
     assert decoded.HasField("highest_bidder_id")
+    assert decoded.HasField("highest_bidder_name")
+    assert decoded.highest_bidder_name == "Alice"
     result = auction.ClientResult(code=auction.RESULT_CODE_NOT_LEADER)
     for field in ("request_id", "auction", "committed_log_index", "known_leader_id"):
         assert not result.HasField(field)
+
+
+def test_client_result_carries_winning_amount_uuid_and_name() -> None:
+    result = auction.ClientResult(
+        code=auction.RESULT_CODE_OK,
+        auction=auction.Auction(
+            auction_id="A001", item_name="Laptop", starting_price_lkr=50_000,
+            status=auction.AUCTION_STATUS_CLOSED, highest_bid_lkr=60_000,
+            highest_bidder_id=BOB_UUID, highest_bidder_name="Bob",
+        ),
+        committed_log_index=5,
+    )
+    decoded = auction.ClientResult.FromString(result.SerializeToString())
+    assert decoded == result
+    assert decoded.HasField("auction")
+    assert decoded.auction.HasField("highest_bidder_name")
+    assert decoded.auction.highest_bidder_name == "Bob"
+
+
+def test_legacy_bid_request_decodes_without_name() -> None:
+    # Serialized with the Phase 1 schema, before bidder_name existed.
+    payload = bytes.fromhex("0a0272321204413030311a0c616c6963652d6c656761637920d8ad03")
+    decoded = auction.BidRequest.FromString(payload)
+    assert (decoded.request_id, decoded.auction_id) == ("r2", "A001")
+    assert (decoded.bidder_id, decoded.amount_lkr) == ("alice-legacy", 55_000)
+    assert not decoded.HasField("bidder_name")
+
+
+def test_legacy_client_result_decodes_snapshot_without_name() -> None:
+    # Serialized with the Phase 1 schema, before highest_bidder_name existed.
+    payload = bytes.fromhex("08011a1a0a0441303031200228d8ad03320c616c6963652d6c65676163792004")
+    decoded = auction.ClientResult.FromString(payload)
+    assert decoded.code == auction.RESULT_CODE_OK
+    assert decoded.committed_log_index == 4
+    assert decoded.auction.auction_id == "A001"
+    assert decoded.auction.status == auction.AUCTION_STATUS_CLOSED
+    assert (decoded.auction.highest_bidder_id, decoded.auction.highest_bid_lkr) == ("alice-legacy", 55_000)
+    assert not decoded.auction.HasField("highest_bidder_name")
 
 
 def test_enums() -> None:
