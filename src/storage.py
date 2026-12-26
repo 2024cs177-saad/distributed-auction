@@ -1,15 +1,21 @@
 """Version 1 SQLite schema and lifecycle for a single auction replica."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
 
+from google.protobuf.message import DecodeError, EncodeError
+
+from proto import cluster_pb2 as cluster
 from src.contracts import HardState, StorageError
 
 SCHEMA_VERSION = 1
 _MAX_TIMEOUT_SECONDS = (2**31 - 1) / 1000  # SQLite's busy timeout is an int in ms.
-_MAX_TERM = 2**63 - 1  # SQLite INTEGER is signed, even though wire terms are uint64.
+_MAX_SQLITE_INTEGER = 2**63 - 1  # SQLite INTEGER is signed; protobuf log counters are uint64.
+_COMMAND_TYPES = frozenset({"create", "bid", "close", "no_op"})
+_LOG_COLUMNS = "log_index, term, logical_clock, command_type, command_payload"
+_LogRow = tuple[int, int, int, str, bytes]
 
 _TABLES = {
     "hard_state": """
@@ -80,6 +86,191 @@ _TABLES = {
         ) STRICT
     """,
 }
+
+
+def _validate_log_integer(value: int, name: str, *, minimum: int = 1) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not minimum <= value <= _MAX_SQLITE_INTEGER
+    ):
+        raise ValueError(f"{name} must be an integer between {minimum} and {_MAX_SQLITE_INTEGER}")
+
+
+def _encode_entry(entry: cluster.LogEntry) -> _LogRow:
+    if not isinstance(entry, cluster.LogEntry):
+        raise ValueError("Expected a LogEntry")
+    _validate_log_integer(entry.log_index, "log index")
+    _validate_log_integer(entry.term, "term")
+    _validate_log_integer(entry.logical_clock, "logical clock", minimum=0)
+    command_type = entry.WhichOneof("command")
+    if command_type is None or command_type not in _COMMAND_TYPES:
+        raise ValueError("LogEntry must select a supported command")
+    command = getattr(entry, command_type)
+    try:
+        payload = command.SerializeToString()
+    except EncodeError as exc:
+        raise ValueError("Invalid log command encoding") from exc
+    if command_type == "no_op" and payload:
+        raise ValueError("NoOp payload must be empty")
+    if command_type != "no_op" and not command.ListFields():
+        raise ValueError("Mutation payload must contain a known command field")
+    return entry.log_index, entry.term, entry.logical_clock, command_type, payload
+
+
+def _decode_entry(row: _LogRow) -> cluster.LogEntry:
+    index, term, clock, command_type, payload = row
+    try:
+        _validate_log_integer(index, "log index")
+        _validate_log_integer(term, "term")
+        _validate_log_integer(clock, "logical clock", minimum=0)
+        if command_type not in _COMMAND_TYPES or not isinstance(payload, bytes):
+            raise ValueError("Unsupported command type or nonbinary payload")
+        if command_type == "no_op" and payload:
+            raise ValueError("NoOp payload must be empty")
+        entry = cluster.LogEntry(log_index=index, term=term, logical_clock=clock)
+        command = getattr(entry, command_type)
+        command.ParseFromString(payload)
+        command.SetInParent()  # Preserve the selected arm even for an empty NoOp.
+        if command_type != "no_op" and not command.ListFields():
+            raise ValueError("Mutation payload must contain a known command field")
+    except (ValueError, DecodeError) as exc:
+        raise StorageError(f"Invalid persisted log entry at index {index}: {exc}") from exc
+    return entry
+
+
+class _RaftLog:
+    """Connection-scoped log operations. Mutations require an active write transaction."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+
+    def last_log_position(self) -> tuple[int, int]:
+        row = self._connection.execute(
+            "SELECT log_index, term FROM raft_log ORDER BY log_index DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return 0, 0
+        index, term = row
+        try:
+            _validate_log_integer(index, "log index")
+            _validate_log_integer(term, "term")
+        except ValueError as exc:
+            raise StorageError(f"Invalid persisted log tail: {exc}") from exc
+        return index, term
+
+    def entry_at(self, index: int) -> cluster.LogEntry | None:
+        _validate_log_integer(index, "log index")
+        row = self._connection.execute(
+            f"SELECT {_LOG_COLUMNS} FROM raft_log WHERE log_index = ?", (index,)
+        ).fetchone()
+        return _decode_entry(row) if row is not None else None
+
+    def term_at(self, index: int) -> int | None:
+        _validate_log_integer(index, "log index", minimum=0)
+        if index == 0:
+            return 0
+        row = self._connection.execute(
+            "SELECT term FROM raft_log WHERE log_index = ?", (index,)
+        ).fetchone()
+        if row is None:
+            return None
+        (term,) = row
+        try:
+            _validate_log_integer(term, "term")
+        except ValueError as exc:
+            raise StorageError(f"Invalid persisted term at index {index}: {exc}") from exc
+        return term
+
+    def entries_from(self, index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]:
+        _validate_log_integer(index, "log index")
+        _validate_log_integer(limit, "limit")
+        rows = self._connection.execute(
+            f"SELECT {_LOG_COLUMNS} FROM raft_log WHERE log_index >= ? ORDER BY log_index LIMIT ?",
+            (index, limit),
+        )
+        entries = []
+        for expected, row in enumerate(rows, start=index):
+            if row[0] != expected:
+                raise StorageError(f"Gap in persisted log at index {expected}")
+            entries.append(_decode_entry(row))
+        return tuple(entries)
+
+    def append_entries(self, entries: Sequence[cluster.LogEntry]) -> None:
+        if len(entries) == 0:
+            return
+        tail_index, tail_term = self.last_log_position()
+        rows = self._sequential_rows(entries, tail_index + 1, tail_term)
+        with self._mutation():
+            self._insert_rows(rows)
+
+    def replace_suffix(self, start_index: int, entries: Sequence[cluster.LogEntry]) -> None:
+        if len(entries) == 0:
+            raise ValueError("Replacement must contain entries; use truncate_suffix for explicit deletion")
+        self._change_suffix(start_index, entries)
+
+    def truncate_suffix(self, start_index: int) -> None:
+        self._change_suffix(start_index, ())
+
+    def _change_suffix(self, start_index: int, entries: Sequence[cluster.LogEntry]) -> None:
+        _validate_log_integer(start_index, "suffix start index")
+        tail, _ = self.last_log_position()
+        row = self._connection.execute(
+            "SELECT commit_index FROM replication_progress WHERE id = 1"
+        ).fetchone()
+        if row is None or not isinstance(row[0], int) or not 0 <= row[0] <= tail:
+            raise StorageError("Missing or invalid persisted commit index")
+        if start_index <= row[0]:
+            raise ValueError("Cannot delete or replace committed log entries")
+        if start_index > tail + 1:
+            raise ValueError("Suffix start index would leave a gap in the log")
+
+        previous_term = self.term_at(start_index - 1)
+        if previous_term is None:
+            raise StorageError(f"Missing log entry before suffix at index {start_index}")
+        rows = self._sequential_rows(entries, start_index, previous_term)
+        with self._mutation():
+            self._connection.execute("DELETE FROM raft_log WHERE log_index >= ?", (start_index,))
+            self._insert_rows(rows)
+
+    @staticmethod
+    def _sequential_rows(
+        entries: Sequence[cluster.LogEntry], start_index: int, previous_term: int
+    ) -> list[_LogRow]:
+        rows = []
+        for expected, entry in enumerate(entries, start=start_index):
+            row = _encode_entry(entry)
+            if row[0] != expected:
+                raise ValueError(f"Expected sequential log index {expected}, got {row[0]}")
+            if row[1] < previous_term:
+                raise ValueError(f"Log term cannot decrease at index {expected}")
+            rows.append(row)
+            previous_term = row[1]
+        return rows
+
+    def _insert_rows(self, rows: list[_LogRow]) -> None:
+        self._connection.executemany(
+            f"INSERT INTO raft_log ({_LOG_COLUMNS}) VALUES (?, ?, ?, ?, ?)", rows
+        )
+
+    @contextmanager
+    def _mutation(self) -> Iterator[None]:
+        # A caller may catch a failure inside the outer transaction. Undo this whole
+        # batch or suffix change before allowing that transaction to continue.
+        connection = self._connection
+        if not connection.in_transaction:
+            raise StorageError("Log mutations require an active write transaction")
+        connection.execute("SAVEPOINT raft_log_mutation")
+        try:
+            yield
+            connection.execute("RELEASE raft_log_mutation")
+        except BaseException as exc:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK TO raft_log_mutation")
+                connection.execute("RELEASE raft_log_mutation")
+            if isinstance(exc, sqlite3.Error):
+                raise StorageError(f"Raft log mutation failed: {exc}") from exc
+            raise
 
 
 class SQLiteStorage:
@@ -160,6 +351,45 @@ class SQLiteStorage:
                 (state.term, state.voted_for),
             )
 
+    def last_log_position(self) -> tuple[int, int]:
+        """Return the last (index, term) together, or (0, 0) for an empty log."""
+        with self._connection() as connection:
+            return _RaftLog(connection).last_log_position()
+
+    def entry_at(self, index: int) -> cluster.LogEntry | None:
+        with self._connection() as connection:
+            return _RaftLog(connection).entry_at(index)
+
+    def term_at(self, index: int) -> int | None:
+        with self._connection() as connection:
+            return _RaftLog(connection).term_at(index)
+
+    def entries_from(self, index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]:
+        with self._connection() as connection:
+            return _RaftLog(connection).entries_from(index, limit=limit)
+
+    def append_local(self, entry: cluster.LogEntry) -> None:
+        self.append_entries((entry,))
+
+    def append_entries(self, entries: Sequence[cluster.LogEntry]) -> None:
+        with self.log_write_transaction() as log:
+            log.append_entries(entries)
+
+    def replace_suffix(self, start_index: int, entries: Sequence[cluster.LogEntry]) -> None:
+        with self.log_write_transaction() as log:
+            log.replace_suffix(start_index, entries)
+
+    def truncate_suffix(self, start_index: int) -> None:
+        with self.log_write_transaction() as log:
+            log.truncate_suffix(start_index)
+
+    @contextmanager
+    def log_write_transaction(self) -> Iterator[_RaftLog]:
+        """Inspect and modify a log under one writer lock; use only inside the context."""
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            yield _RaftLog(connection)
+
     def _read_hard_state(self, connection: sqlite3.Connection) -> HardState:
         rows = connection.execute("SELECT id, current_term, voted_for FROM hard_state").fetchmany(2)
         if len(rows) != 1 or rows[0][0] != 1:
@@ -177,8 +407,8 @@ class SQLiteStorage:
     def _validate_hard_state(state: HardState) -> None:
         if isinstance(state.term, bool) or not isinstance(state.term, int):
             raise ValueError("Term must be an integer")
-        if not 0 <= state.term <= _MAX_TERM:
-            raise ValueError(f"Term must be between 0 and {_MAX_TERM}")
+        if not 0 <= state.term <= _MAX_SQLITE_INTEGER:
+            raise ValueError(f"Term must be between 0 and {_MAX_SQLITE_INTEGER}")
         if state.voted_for is not None:
             if not isinstance(state.voted_for, str) or not state.voted_for.strip():
                 raise ValueError("Vote must be a nonblank candidate ID")
