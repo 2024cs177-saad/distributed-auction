@@ -10,7 +10,7 @@ from google.protobuf.message import DecodeError, EncodeError
 
 from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
-from src.contracts import AuctionSnapshot, HardState, LogProgress, StorageError
+from src.contracts import AuctionSnapshot, HardState, LogProgress, Mutation, RecordedRequest, StorageError
 
 SCHEMA_VERSION = 1
 _MAX_TIMEOUT_SECONDS = (2**31 - 1) / 1000  # SQLite's busy timeout is an int in ms.
@@ -28,6 +28,14 @@ _STATUS_TO_SQL = {
 }
 _STATUS_FROM_SQL = {label: status for status, label in _STATUS_TO_SQL.items()}
 _AuctionRow = tuple[str, str, int, str, int | None, str | None, str | None]
+_FINAL_MUTATION_CODES = frozenset({
+    auction.RESULT_CODE_OK,
+    auction.RESULT_CODE_ALREADY_EXISTS,
+    auction.RESULT_CODE_NOT_FOUND,
+    auction.RESULT_CODE_BID_TOO_LOW,
+    auction.RESULT_CODE_AUCTION_CLOSED,
+    auction.RESULT_CODE_ID_CONFLICT,
+})
 
 _TABLES = {
     "hard_state": """
@@ -198,7 +206,7 @@ class _RaftLog:
         if through_index <= current.commit_index:
             return
 
-        with self._mutation():
+        with _storage_mutation(self._connection):
             self._connection.execute(
                 "UPDATE replication_progress SET commit_index = ? WHERE id = 1", (through_index,)
             )
@@ -245,7 +253,7 @@ class _RaftLog:
             return
         tail_index, tail_term = self.last_log_position()
         rows = self._sequential_rows(entries, tail_index + 1, tail_term)
-        with self._mutation():
+        with _storage_mutation(self._connection):
             self._insert_rows(rows)
 
     def replace_suffix(self, start_index: int, entries: Sequence[cluster.LogEntry]) -> None:
@@ -268,7 +276,7 @@ class _RaftLog:
         if previous_term is None:
             raise StorageError(f"Missing log entry before suffix at index {start_index}")
         rows = self._sequential_rows(entries, start_index, previous_term)
-        with self._mutation():
+        with _storage_mutation(self._connection):
             self._connection.execute("DELETE FROM raft_log WHERE log_index >= ?", (start_index,))
             self._insert_rows(rows)
 
@@ -292,27 +300,25 @@ class _RaftLog:
             f"INSERT INTO raft_log ({_LOG_COLUMNS}) VALUES (?, ?, ?, ?, ?)", rows
         )
 
-    @contextmanager
-    def _mutation(self) -> Iterator[None]:
-        # A caller may catch a failure inside the outer transaction. Undo this whole
-        # batch or suffix change before allowing that transaction to continue.
-        connection = self._connection
-        if not connection.in_transaction:
-            raise StorageError("Log mutations require an active write transaction")
-        connection.execute("SAVEPOINT raft_log_mutation")
-        try:
-            yield
-            connection.execute("RELEASE raft_log_mutation")
-        except BaseException as exc:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK TO raft_log_mutation")
-                connection.execute("RELEASE raft_log_mutation")
-            if isinstance(exc, sqlite3.Error):
-                raise StorageError(f"Raft log mutation failed: {exc}") from exc
-            raise
+@contextmanager
+def _storage_mutation(connection: sqlite3.Connection) -> Iterator[None]:
+    # Keep a multi-statement operation atomic even if its caller catches an error.
+    if not connection.in_transaction:
+        raise StorageError("Mutations require an active write transaction")
+    connection.execute("SAVEPOINT storage_mutation")
+    try:
+        yield
+        connection.execute("RELEASE storage_mutation")
+    except BaseException as exc:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK TO storage_mutation")
+            connection.execute("RELEASE storage_mutation")
+        if isinstance(exc, sqlite3.Error):
+            raise StorageError(f"Storage mutation failed: {exc}") from exc
+        raise
 
 
-def _validate_auction_text(value: str, name: str) -> None:
+def _validate_nonblank_text(value: str, name: str) -> None:
     if not isinstance(value, str):
         raise TypeError(f"{name} must be a string")
     if not value.strip() or value.startswith("\0"):
@@ -321,8 +327,8 @@ def _validate_auction_text(value: str, name: str) -> None:
 
 def _validate_auction_row(row: _AuctionRow) -> None:
     auction_id, item_name, starting_price, status, bid, bidder_id, bidder_name = row
-    _validate_auction_text(auction_id, "auction ID")
-    _validate_auction_text(item_name, "item name")
+    _validate_nonblank_text(auction_id, "auction ID")
+    _validate_nonblank_text(item_name, "item name")
     _validate_log_integer(starting_price, "starting price")
     if status not in _STATUS_FROM_SQL:
         raise ValueError("Auction status must be OPEN or CLOSED")
@@ -332,8 +338,8 @@ def _validate_auction_row(row: _AuctionRow) -> None:
         raise ValueError("Highest bid, bidder ID and bidder name must all be present or absent")
 
     _validate_log_integer(bid, "highest bid", minimum=starting_price)
-    _validate_auction_text(bidder_id, "bidder ID")
-    _validate_auction_text(bidder_name, "bidder name")
+    _validate_nonblank_text(bidder_id, "bidder ID")
+    _validate_nonblank_text(bidder_name, "bidder name")
     try:
         parsed_id = UUID(bidder_id)
     except ValueError as exc:
@@ -342,8 +348,47 @@ def _validate_auction_row(row: _AuctionRow) -> None:
         raise ValueError("Bidder ID must be a full hyphenated UUID")
 
 
+def _auction_row(snapshot: auction.Auction) -> _AuctionRow:
+    status = _STATUS_TO_SQL.get(snapshot.status)
+    if status is None:
+        raise ValueError("Auction status must be OPEN or CLOSED")
+    row = (
+        snapshot.auction_id, snapshot.item_name, snapshot.starting_price_lkr, status,
+        snapshot.highest_bid_lkr if snapshot.HasField("highest_bid_lkr") else None,
+        snapshot.highest_bidder_id if snapshot.HasField("highest_bidder_id") else None,
+        snapshot.highest_bidder_name if snapshot.HasField("highest_bidder_name") else None,
+    )
+    _validate_auction_row(row)
+    return row
+
+
+def _same_mutation(first: Mutation, second: Mutation) -> bool:
+    # Mutation payloads currently contain only scalar fields. ListFields preserves
+    # optional presence and excludes unknown wire fields from payload identity.
+    return type(first) is type(second) and first.ListFields() == second.ListFields()
+
+
+def _outcome_index(request_id: str, result: auction.ClientResult) -> int:
+    if not isinstance(result, auction.ClientResult):
+        raise TypeError("Expected a ClientResult")
+    if result.code not in _FINAL_MUTATION_CODES:
+        raise ValueError("ClientResult code is not a completed mutation outcome")
+    if not result.HasField("request_id") or result.request_id != request_id:
+        raise ValueError("ClientResult request ID does not match the mutation")
+    if result.HasField("known_leader_id"):
+        raise ValueError("Completed mutation outcomes cannot include a leader hint")
+    if not result.HasField("committed_log_index"):
+        raise ValueError("ClientResult must include its original outcome index")
+    _validate_log_integer(result.committed_log_index, "outcome index")
+    if result.code == auction.RESULT_CODE_OK and not result.HasField("auction"):
+        raise ValueError("Successful mutation result must include an auction snapshot")
+    if result.HasField("auction"):
+        _auction_row(result.auction)
+    return result.committed_log_index
+
+
 class _AuctionRows:
-    """Implement the auction portion of AuctionTransaction on a caller-owned transaction."""
+    """Auction state, requests and results on a caller-owned transaction."""
 
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
@@ -351,7 +396,7 @@ class _AuctionRows:
     def get_auction(self, auction_id: str) -> auction.Auction | None:
         if not self._connection.in_transaction:
             raise StorageError("Auction reads require an active transaction")
-        _validate_auction_text(auction_id, "auction ID")
+        _validate_nonblank_text(auction_id, "auction ID")
         try:
             row = self._connection.execute(
                 f"SELECT {_AUCTION_COLUMNS} FROM auctions WHERE auction_id = ?", (auction_id,)
@@ -381,16 +426,7 @@ class _AuctionRows:
             raise StorageError("Auction writes require an active transaction")
         if not isinstance(snapshot, auction.Auction):
             raise TypeError("Expected an Auction snapshot")
-        status = _STATUS_TO_SQL.get(snapshot.status)
-        if status is None:
-            raise ValueError("Auction status must be OPEN or CLOSED")
-        row = (
-            snapshot.auction_id, snapshot.item_name, snapshot.starting_price_lkr, status,
-            snapshot.highest_bid_lkr if snapshot.HasField("highest_bid_lkr") else None,
-            snapshot.highest_bidder_id if snapshot.HasField("highest_bidder_id") else None,
-            snapshot.highest_bidder_name if snapshot.HasField("highest_bidder_name") else None,
-        )
-        _validate_auction_row(row)
+        row = _auction_row(snapshot)
         try:
             self._connection.execute(
                 f"""INSERT INTO auctions ({_AUCTION_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -405,6 +441,140 @@ class _AuctionRows:
             )
         except sqlite3.Error as exc:
             raise StorageError(f"Could not write auction {snapshot.auction_id!r}: {exc}") from exc
+
+    def get_request(self, request_id: str) -> RecordedRequest | None:
+        self._require_request_transaction()
+        _validate_nonblank_text(request_id, "request ID")
+        index = self._original_index(request_id)
+        if index is None:
+            return None
+        try:
+            command = self._mutation_at(index)
+            result = self._read_result(index)
+            if result is None:
+                raise ValueError("Missing original applied result")
+            self._validate_original(request_id, index, command, result)
+        except (TypeError, ValueError) as exc:
+            raise StorageError(f"Invalid recorded request {request_id!r}: {exc}") from exc
+        return RecordedRequest(command, result)
+
+    def put_request(self, request_id: str, record: RecordedRequest) -> None:
+        """Insert the original result and its request mapping together, exactly once."""
+        self._require_request_transaction()
+        _validate_nonblank_text(request_id, "request ID")
+        if not isinstance(record, RecordedRequest):
+            raise TypeError("Expected a RecordedRequest")
+        index = _outcome_index(request_id, record.result)
+        command = self._mutation_at(index)
+        self._validate_original(request_id, index, command, record.result)
+        if not _same_mutation(command, record.command):
+            raise ValueError("Recorded command does not match the original log mutation")
+
+        with _storage_mutation(self._connection):
+            self._insert_result(index, record.result)
+            self._connection.execute(
+                "INSERT INTO processed_requests (request_id, original_log_index) VALUES (?, ?)",
+                (request_id, index),
+            )
+
+    def get_result(self, index: int) -> auction.ClientResult | None:
+        """Read a staged or durable result; callers own application-progress checks."""
+        self._require_request_transaction()
+        _validate_log_integer(index, "result index")
+        result = self._read_result(index)
+        if result is None:
+            return None
+        try:
+            command = self._mutation_at(index)
+            original = self.get_request(command.request_id)
+            if original is None:
+                raise ValueError("Missing original request mapping")
+            if original.result.committed_log_index != index:
+                self._validate_later_result(index, command, result, original)
+        except (TypeError, ValueError) as exc:
+            raise StorageError(f"Invalid applied result at index {index}: {exc}") from exc
+        return result
+
+    def put_result(self, index: int, result: auction.ClientResult) -> None:
+        """Stage a retry or conflict result; put_request owns original results."""
+        self._require_request_transaction()
+        _validate_log_integer(index, "result index")
+        command = self._mutation_at(index)
+        original = self.get_request(command.request_id)
+        if original is None:
+            raise ValueError("No original request; store the first result using put_request")
+        self._validate_later_result(index, command, result, original)
+        with _storage_mutation(self._connection):
+            self._insert_result(index, result)
+
+    def _require_request_transaction(self) -> None:
+        if not self._connection.in_transaction:
+            raise StorageError("Request and result operations require an active transaction")
+
+    def _original_index(self, request_id: str) -> int | None:
+        row = self._connection.execute(
+            "SELECT original_log_index FROM processed_requests WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        (index,) = row
+        try:
+            _validate_log_integer(index, "original log index")
+        except ValueError as exc:
+            raise StorageError(f"Invalid recorded request {request_id!r}: {exc}") from exc
+        return index
+
+    def _mutation_at(self, index: int) -> Mutation:
+        entry = _RaftLog(self._connection).entry_at(index)
+        if entry is None:
+            raise ValueError(f"Missing original or applied log entry at index {index}")
+        command_type = entry.WhichOneof("command")
+        if command_type not in ("create", "bid", "close"):
+            raise ValueError(f"Log entry at index {index} is not a client mutation")
+        return getattr(entry, command_type)
+
+    def _read_result(self, index: int) -> auction.ClientResult | None:
+        row = self._connection.execute(
+            "SELECT result_payload FROM applied_results WHERE log_index = ?", (index,)
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return auction.ClientResult.FromString(row[0])
+        except (TypeError, DecodeError) as exc:
+            raise StorageError(f"Malformed applied result at index {index}") from exc
+
+    def _insert_result(self, index: int, result: auction.ClientResult) -> None:
+        self._connection.execute(
+            "INSERT INTO applied_results (log_index, result_payload) VALUES (?, ?)",
+            (index, result.SerializeToString()),
+        )
+
+    @staticmethod
+    def _validate_original(
+        request_id: str, index: int, command: Mutation, result: auction.ClientResult
+    ) -> None:
+        if command.request_id != request_id:
+            raise ValueError("Log mutation request ID does not match the request mapping")
+        if _outcome_index(request_id, result) != index:
+            raise ValueError("Original result must refer to its own log index")
+        if result.code == auction.RESULT_CODE_ID_CONFLICT:
+            raise ValueError("ID_CONFLICT cannot be the original result")
+        if result.code == auction.RESULT_CODE_OK and result.auction.auction_id != command.auction_id:
+            raise ValueError("Successful result snapshot does not match the mutation's auction")
+
+    @staticmethod
+    def _validate_later_result(
+        index: int, command: Mutation, result: auction.ClientResult, original: RecordedRequest
+    ) -> None:
+        outcome_index = _outcome_index(command.request_id, result)
+        if original.result.committed_log_index >= index:
+            raise ValueError("A retry or conflict must follow its original result")
+        if result.code == auction.RESULT_CODE_ID_CONFLICT:
+            if outcome_index != index:
+                raise ValueError("ID_CONFLICT must refer to its own log index")
+        elif not _same_mutation(command, original.command) or result != original.result:
+            raise ValueError("A replay must preserve the original command and result")
 
 
 class SQLiteStorage:
@@ -503,6 +673,27 @@ class SQLiteStorage:
             progress = _RaftLog(connection).progress()
             snapshot = _AuctionRows(connection).get_auction(auction_id)
             return AuctionSnapshot(snapshot, progress.last_applied)
+
+    def recorded_request(self, request_id: str) -> RecordedRequest | None:
+        """Read the original command and outcome from one local snapshot."""
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN")
+            return _AuctionRows(connection).get_request(request_id)
+
+    def result_at(self, index: int) -> auction.ClientResult | None:
+        """Return the outcome at an applied log index, including a replay if present."""
+        _validate_log_integer(index, "result index")
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN")
+            log = _RaftLog(connection)
+            if index > log.progress().last_applied:
+                return None
+            result = _AuctionRows(connection).get_result(index)
+            if result is None:
+                entry = log.entry_at(index)
+                if entry is not None and entry.WhichOneof("command") != "no_op":
+                    raise StorageError(f"Missing result for applied mutation at index {index}")
+            return result
 
     def advance_commit(self, through_index: int) -> None:
         """Durably advance the local commit watermark; ignore valid stale or repeated indexes."""
