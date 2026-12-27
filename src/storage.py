@@ -170,8 +170,15 @@ def _decode_entry(row: _LogRow) -> cluster.LogEntry:
 class _RaftLog:
     """Connection-scoped log operations. Mutations require an active write transaction."""
 
-    def __init__(self, connection: sqlite3.Connection) -> None:
-        self._connection = connection
+    def __init__(self, connection: sqlite3.Connection, *, write_scope: bool = False) -> None:
+        self._conn = connection
+        self._write_scope = write_scope
+
+    @property
+    def _connection(self) -> sqlite3.Connection:
+        if self._write_scope and not self._conn.in_transaction:
+            raise StorageError("Log write transaction is no longer active")
+        return self._conn
 
     def last_log_position(self) -> tuple[int, int]:
         row = self._connection.execute(
@@ -228,9 +235,10 @@ class _RaftLog:
 
     def term_at(self, index: int) -> int | None:
         _validate_log_integer(index, "log index", minimum=0)
+        connection = self._connection
         if index == 0:
             return 0
-        row = self._connection.execute(
+        row = connection.execute(
             "SELECT term FROM raft_log WHERE log_index = ?", (index,)
         ).fetchone()
         if row is None:
@@ -257,11 +265,12 @@ class _RaftLog:
         return tuple(entries)
 
     def append_entries(self, entries: Sequence[cluster.LogEntry]) -> None:
+        connection = self._connection
         if len(entries) == 0:
             return
         tail_index, tail_term = self.last_log_position()
         rows = self._sequential_rows(entries, tail_index + 1, tail_term)
-        with _storage_mutation(self._connection):
+        with _storage_mutation(connection):
             self._insert_rows(rows)
 
     def replace_suffix(self, start_index: int, entries: Sequence[cluster.LogEntry]) -> None:
@@ -318,9 +327,12 @@ def _storage_mutation(connection: sqlite3.Connection) -> Iterator[None]:
         yield
         connection.execute("RELEASE storage_mutation")
     except BaseException as exc:
+        # SQLite may have rolled back the entire transaction, removing the savepoint.
         if connection.in_transaction:
             connection.execute("ROLLBACK TO storage_mutation")
             connection.execute("RELEASE storage_mutation")
+        elif isinstance(exc, sqlite3.Error):
+            raise StorageError(f"SQLite aborted the outer transaction: {exc}") from exc
         if isinstance(exc, sqlite3.Error):
             raise StorageError(f"Storage mutation failed: {exc}") from exc
         raise
@@ -870,7 +882,11 @@ class SQLiteStorage:
         """Inspect and modify a log under one writer lock; use only inside the context."""
         with self._connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
-            yield _RaftLog(connection)
+            yield _RaftLog(connection, write_scope=True)
+            # The connection context would otherwise return normally without
+            # committing if the caller caught an engine-aborting error.
+            if not connection.in_transaction:
+                raise StorageError("Log write transaction ended before commit")
 
     def _read_hard_state(self, connection: sqlite3.Connection) -> HardState:
         rows = connection.execute("SELECT id, current_term, voted_for FROM hard_state").fetchmany(2)

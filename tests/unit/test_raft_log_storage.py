@@ -269,6 +269,94 @@ def test_batch_rolls_back_after_sql_failure(storage: SQLiteStorage, path: Path) 
     assert snapshot(SQLiteStorage.open(path)) == (noop(1),)
 
 
+@pytest.mark.parametrize("failure", ["trigger-rollback", "sqlite-full"])
+def test_caught_engine_rollback_makes_log_context_fail(
+    storage: SQLiteStorage, path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    storage.append_local(noop(1))
+    storage.advance_commit(1)
+    connect = sqlite3.connect
+    opened = []
+    failing_entry = noop(3)
+
+    if failure == "trigger-rollback":
+        expected_code = sqlite3.SQLITE_CONSTRAINT_TRIGGER
+        with closing(connect(path)) as conn, conn:
+            conn.execute("""
+                CREATE TRIGGER abort_log BEFORE INSERT ON raft_log
+                WHEN NEW.log_index = 3
+                BEGIN SELECT RAISE(ROLLBACK, 'injected outer rollback'); END
+            """)
+    else:
+        expected_code = sqlite3.SQLITE_FULL
+        failing_entry = cluster.LogEntry(
+            log_index=3, term=1,
+            create=auction.CreateRequest(
+                request_id="r3", auction_id="A001", item_name="x" * 200_000, starting_price_lkr=1,
+            ),
+        )
+
+    def tracked_connection(*args, **kwargs) -> sqlite3.Connection:
+        conn = connect(*args, **kwargs)
+        opened.append(conn)
+        if failure == "sqlite-full":
+            (pages,) = conn.execute("PRAGMA page_count").fetchone()
+            assert conn.execute(f"PRAGMA max_page_count = {pages}").fetchone() == (pages,)
+        return conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", tracked_connection)
+        with pytest.raises(StorageError, match="ended before commit"):
+            with storage.log_write_transaction() as log:
+                log.append_entries([noop(2)])
+                assert log.last_log_position() == (2, 1)
+                with pytest.raises(StorageError) as caught:
+                    log.append_entries([failing_entry])
+                cause = caught.value.__cause__
+                assert isinstance(cause, sqlite3.Error)
+                assert cause.sqlite_errorcode == expected_code
+                assert len(opened) == 1 and not opened[0].in_transaction
+                with pytest.raises(StorageError, match="no longer active"):
+                    log.append_entries([noop(2)])
+                with pytest.raises(StorageError, match="no longer active"):
+                    log.advance_commit(2)
+                with pytest.raises(StorageError, match="no longer active"):
+                    log.advance_commit(1)  # A repeated notification must not acknowledge a lost scope.
+                with pytest.raises(StorageError, match="no longer active"):
+                    log.progress()
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")
+
+    reopened = SQLiteStorage.open(path)
+    assert snapshot(reopened) == (noop(1),)
+    assert reopened.progress().commit_index == 1
+    assert reopened.progress().last_applied == 0
+    reopened.append_local(noop(2))
+    assert snapshot(reopened) == (noop(1), noop(2))
+
+
+def test_caught_statement_failure_keeps_earlier_staged_work_committable(
+    storage: SQLiteStorage, path: Path
+) -> None:
+    storage.append_local(noop(1))
+    storage.advance_commit(1)
+    install_insert_failure(path, 3)
+
+    with storage.log_write_transaction() as log:
+        log.append_entries([noop(2)])
+        with pytest.raises(StorageError, match="injected insertion failure") as caught:
+            log.append_entries([noop(3)])
+        assert caught.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_TRIGGER
+        assert log.entries_from(1, limit=3) == (noop(1), noop(2))
+        log.advance_commit(2)
+
+    reopened = SQLiteStorage.open(path)
+    assert snapshot(reopened) == (noop(1), noop(2))
+    assert reopened.progress().commit_index == 2
+    assert reopened.progress().last_applied == 0
+
+
 def test_failed_replacement_restores_suffix_even_if_failure_is_caught_inside_transaction(
     populated: SQLiteStorage, path: Path
 ) -> None:
