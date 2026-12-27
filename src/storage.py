@@ -4,11 +4,13 @@ from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
+from uuid import UUID
 
 from google.protobuf.message import DecodeError, EncodeError
 
+from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
-from src.contracts import HardState, LogProgress, StorageError
+from src.contracts import AuctionSnapshot, HardState, LogProgress, StorageError
 
 SCHEMA_VERSION = 1
 _MAX_TIMEOUT_SECONDS = (2**31 - 1) / 1000  # SQLite's busy timeout is an int in ms.
@@ -16,6 +18,16 @@ _MAX_SQLITE_INTEGER = 2**63 - 1  # SQLite INTEGER is signed; protobuf log counte
 _COMMAND_TYPES = frozenset({"create", "bid", "close", "no_op"})
 _LOG_COLUMNS = "log_index, term, logical_clock, command_type, command_payload"
 _LogRow = tuple[int, int, int, str, bytes]
+_HIGHEST_BID_FIELDS = ("highest_bid_lkr", "highest_bidder_id", "highest_bidder_name")
+_AUCTION_COLUMNS = ", ".join(
+    ("auction_id", "item_name", "starting_price_lkr", "status", *_HIGHEST_BID_FIELDS)
+)
+_STATUS_TO_SQL = {
+    auction.AUCTION_STATUS_OPEN: "OPEN",
+    auction.AUCTION_STATUS_CLOSED: "CLOSED",
+}
+_STATUS_FROM_SQL = {label: status for status, label in _STATUS_TO_SQL.items()}
+_AuctionRow = tuple[str, str, int, str, int | None, str | None, str | None]
 
 _TABLES = {
     "hard_state": """
@@ -300,6 +312,101 @@ class _RaftLog:
             raise
 
 
+def _validate_auction_text(value: str, name: str) -> None:
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string")
+    if not value.strip() or value.startswith("\0"):
+        raise ValueError(f"{name} must be nonblank")
+
+
+def _validate_auction_row(row: _AuctionRow) -> None:
+    auction_id, item_name, starting_price, status, bid, bidder_id, bidder_name = row
+    _validate_auction_text(auction_id, "auction ID")
+    _validate_auction_text(item_name, "item name")
+    _validate_log_integer(starting_price, "starting price")
+    if status not in _STATUS_FROM_SQL:
+        raise ValueError("Auction status must be OPEN or CLOSED")
+    if bid is None and bidder_id is None and bidder_name is None:
+        return
+    if bid is None or bidder_id is None or bidder_name is None:
+        raise ValueError("Highest bid, bidder ID and bidder name must all be present or absent")
+
+    _validate_log_integer(bid, "highest bid", minimum=starting_price)
+    _validate_auction_text(bidder_id, "bidder ID")
+    _validate_auction_text(bidder_name, "bidder name")
+    try:
+        parsed_id = UUID(bidder_id)
+    except ValueError as exc:
+        raise ValueError("Bidder ID must be a full hyphenated UUID") from exc
+    if str(parsed_id) != bidder_id.lower():
+        raise ValueError("Bidder ID must be a full hyphenated UUID")
+
+
+class _AuctionRows:
+    """Implement the auction portion of AuctionTransaction on a caller-owned transaction."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+
+    def get_auction(self, auction_id: str) -> auction.Auction | None:
+        if not self._connection.in_transaction:
+            raise StorageError("Auction reads require an active transaction")
+        _validate_auction_text(auction_id, "auction ID")
+        try:
+            row = self._connection.execute(
+                f"SELECT {_AUCTION_COLUMNS} FROM auctions WHERE auction_id = ?", (auction_id,)
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not read auction {auction_id!r}: {exc}") from exc
+        if row is None:
+            return None
+
+        try:
+            _validate_auction_row(row)
+        except (TypeError, ValueError) as exc:
+            raise StorageError(f"Invalid persisted auction {auction_id!r}: {exc}") from exc
+        stored_id, item_name, starting_price, status, bid, bidder_id, bidder_name = row
+        snapshot = auction.Auction(
+            auction_id=stored_id, item_name=item_name,
+            starting_price_lkr=starting_price, status=_STATUS_FROM_SQL[status],
+        )
+        if bid is not None:
+            snapshot.highest_bid_lkr = bid
+            snapshot.highest_bidder_id = bidder_id
+            snapshot.highest_bidder_name = bidder_name
+        return snapshot
+
+    def put_auction(self, snapshot: auction.Auction) -> None:
+        if not self._connection.in_transaction:
+            raise StorageError("Auction writes require an active transaction")
+        if not isinstance(snapshot, auction.Auction):
+            raise TypeError("Expected an Auction snapshot")
+        status = _STATUS_TO_SQL.get(snapshot.status)
+        if status is None:
+            raise ValueError("Auction status must be OPEN or CLOSED")
+        row = (
+            snapshot.auction_id, snapshot.item_name, snapshot.starting_price_lkr, status,
+            snapshot.highest_bid_lkr if snapshot.HasField("highest_bid_lkr") else None,
+            snapshot.highest_bidder_id if snapshot.HasField("highest_bidder_id") else None,
+            snapshot.highest_bidder_name if snapshot.HasField("highest_bidder_name") else None,
+        )
+        _validate_auction_row(row)
+        try:
+            self._connection.execute(
+                f"""INSERT INTO auctions ({_AUCTION_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (auction_id) DO UPDATE SET
+                        item_name = excluded.item_name,
+                        starting_price_lkr = excluded.starting_price_lkr,
+                        status = excluded.status,
+                        highest_bid_lkr = excluded.highest_bid_lkr,
+                        highest_bidder_id = excluded.highest_bidder_id,
+                        highest_bidder_name = excluded.highest_bidder_name""",
+                row,
+            )
+        except sqlite3.Error as exc:
+            raise StorageError(f"Could not write auction {snapshot.auction_id!r}: {exc}") from exc
+
+
 class SQLiteStorage:
     """Configure a node database; use create() to provision or open() to reopen."""
 
@@ -388,6 +495,14 @@ class SQLiteStorage:
         with self._connection() as connection, connection:
             connection.execute("BEGIN")
             return _RaftLog(connection).progress()
+
+    def auction_snapshot(self, auction_id: str) -> AuctionSnapshot:
+        """Read a local auction and its applied index from one SQLite snapshot."""
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN")
+            progress = _RaftLog(connection).progress()
+            snapshot = _AuctionRows(connection).get_auction(auction_id)
+            return AuctionSnapshot(snapshot, progress.last_applied)
 
     def advance_commit(self, through_index: int) -> None:
         """Durably advance the local commit watermark; ignore valid stale or repeated indexes."""
