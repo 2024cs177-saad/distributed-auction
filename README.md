@@ -42,4 +42,4 @@ Contract tests check schemas, imports, serialization, example configurations, an
 
 Review the foundation on `feature/project-foundation` before integration into `dev`. A plain clone checks out the remote's default branch (`main`), not `dev`. After the foundation PR merges, new members can clone with `--branch dev` and check out their assigned feature branch; existing members should fetch and merge `origin/dev` into their feature branch to preserve their work and commit history. See [branch setup](docs/DEVELOPMENT.md#branch-setup-after-the-foundation-pr-merges) for both cases. Members work on their own branches and open PRs into `dev`.
 
-[Architecture](docs/ARCHITECTURE.md) · [Interfaces](docs/INTERFACES.md) · [Team responsibilities](docs/TEAM_RESPONSIBILITIES.md) · [Development](docs/DEVELOPMENT.md) · [Test plan](docs/TEST_PLAN.md) · [Decisions](docs/DECISIONS.md)
+[Architecture](docs/ARCHITECTURE.md) · [Storage](docs/STORAGE.md) · [Interfaces](docs/INTERFACES.md) · [Team responsibilities](docs/TEAM_RESPONSIBILITIES.md) · [Development](docs/DEVELOPMENT.md) · [Test plan](docs/TEST_PLAN.md) · [Decisions](docs/DECISIONS.md)
