@@ -8,7 +8,7 @@ import sqlite3
 from google.protobuf.message import DecodeError, EncodeError
 
 from proto import cluster_pb2 as cluster
-from src.contracts import HardState, StorageError
+from src.contracts import HardState, LogProgress, StorageError
 
 SCHEMA_VERSION = 1
 _MAX_TIMEOUT_SECONDS = (2**31 - 1) / 1000  # SQLite's busy timeout is an int in ms.
@@ -159,6 +159,38 @@ class _RaftLog:
             raise StorageError(f"Invalid persisted log tail: {exc}") from exc
         return index, term
 
+    def progress(self) -> LogProgress:
+        rows = self._connection.execute(
+            "SELECT id, commit_index, last_applied FROM replication_progress"
+        ).fetchmany(2)
+        if len(rows) != 1 or rows[0][0] != 1:
+            raise StorageError("Missing or invalid replication_progress singleton")
+        _, committed, applied = rows[0]
+        last_index, last_term = self.last_log_position()
+        if not (
+            isinstance(applied, int)
+            and isinstance(committed, int)
+            and 0 <= applied <= committed <= last_index
+        ):
+            raise StorageError(
+                f"Invalid replication progress: last_applied={applied}, "
+                f"commit_index={committed}, log tail={last_index}"
+            )
+        return LogProgress(last_index, last_term, committed, applied)
+
+    def advance_commit(self, through_index: int) -> None:
+        _validate_log_integer(through_index, "commit index", minimum=0)
+        current = self.progress()
+        if through_index > current.last_log_index:
+            raise ValueError("Commit index cannot exceed the stored log tail")
+        if through_index <= current.commit_index:
+            return
+
+        with self._mutation():
+            self._connection.execute(
+                "UPDATE replication_progress SET commit_index = ? WHERE id = 1", (through_index,)
+            )
+
     def entry_at(self, index: int) -> cluster.LogEntry | None:
         _validate_log_integer(index, "log index")
         row = self._connection.execute(
@@ -214,15 +246,10 @@ class _RaftLog:
 
     def _change_suffix(self, start_index: int, entries: Sequence[cluster.LogEntry]) -> None:
         _validate_log_integer(start_index, "suffix start index")
-        tail, _ = self.last_log_position()
-        row = self._connection.execute(
-            "SELECT commit_index FROM replication_progress WHERE id = 1"
-        ).fetchone()
-        if row is None or not isinstance(row[0], int) or not 0 <= row[0] <= tail:
-            raise StorageError("Missing or invalid persisted commit index")
-        if start_index <= row[0]:
+        current = self.progress()
+        if start_index <= current.commit_index:
             raise ValueError("Cannot delete or replace committed log entries")
-        if start_index > tail + 1:
+        if start_index > current.last_log_index + 1:
             raise ValueError("Suffix start index would leave a gap in the log")
 
         previous_term = self.term_at(start_index - 1)
@@ -356,6 +383,17 @@ class SQLiteStorage:
         with self._connection() as connection:
             return _RaftLog(connection).last_log_position()
 
+    def progress(self) -> LogProgress:
+        """Read the stored tail and both watermarks from one SQLite read snapshot."""
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN")
+            return _RaftLog(connection).progress()
+
+    def advance_commit(self, through_index: int) -> None:
+        """Durably advance the local commit watermark; ignore valid stale or repeated indexes."""
+        with self.log_write_transaction() as log:
+            log.advance_commit(through_index)
+
     def entry_at(self, index: int) -> cluster.LogEntry | None:
         with self._connection() as connection:
             return _RaftLog(connection).entry_at(index)
@@ -472,20 +510,4 @@ class SQLiteStorage:
                 raise StorageError(f"Foreign key check failed for {self._path}")
 
             self._read_hard_state(connection)
-
-            progress = connection.execute(
-                "SELECT id, commit_index, last_applied FROM replication_progress"
-            ).fetchmany(2)
-            if len(progress) != 1 or progress[0][0] != 1:
-                raise StorageError(f"Missing or invalid replication_progress singleton in {self._path}")
-            _, committed, applied = progress[0]
-            (last_index,) = connection.execute(
-                "SELECT COALESCE(MAX(log_index), 0) FROM raft_log"
-            ).fetchone()
-            if not (
-                isinstance(applied, int)
-                and isinstance(committed, int)
-                and isinstance(last_index, int)
-                and 0 <= applied <= committed <= last_index
-            ):
-                raise StorageError(f"Invalid replication progress in {self._path}")
+            _RaftLog(connection).progress()
