@@ -10,7 +10,15 @@ from google.protobuf.message import DecodeError, EncodeError
 
 from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
-from src.contracts import AuctionSnapshot, HardState, LogProgress, Mutation, RecordedRequest, StorageError
+from src.contracts import (
+    AuctionSnapshot,
+    HardState,
+    LogProgress,
+    Mutation,
+    RecordedRequest,
+    StateMachine,
+    StorageError,
+)
 
 SCHEMA_VERSION = 1
 _MAX_TIMEOUT_SECONDS = (2**31 - 1) / 1000  # SQLite's busy timeout is an int in ms.
@@ -577,6 +585,113 @@ class _AuctionRows:
             raise ValueError("A replay must preserve the original command and result")
 
 
+class _ApplicationTransaction:
+    """Thread-confined AuctionTransaction view for one state-machine call."""
+
+    def __init__(self, rows: _AuctionRows, index: int, command: Mutation | None) -> None:
+        self._rows: _AuctionRows | None = rows
+        self._index = index
+        self._command = command
+        self._wrote_auction = False
+        self._failure: Exception | None = None
+
+    @contextmanager
+    def _active_rows(self) -> Iterator[_AuctionRows]:
+        if self._rows is None:
+            raise StorageError("Application transaction is closed")
+        try:
+            yield self._rows
+        except Exception as exc:
+            # Even if the state machine catches this error, it cannot commit
+            # an application with only some of its requested writes.
+            self._failure = exc
+            raise
+
+    def _close(self) -> None:
+        self._rows = None
+
+    def _check_success(self) -> None:
+        if self._failure is not None:
+            raise self._failure
+
+    def get_auction(self, auction_id: str) -> auction.Auction | None:
+        with self._active_rows() as rows:
+            return rows.get_auction(auction_id)
+
+    def put_auction(self, snapshot: auction.Auction) -> None:
+        with self._active_rows() as rows:
+            if self._command is None:
+                raise StorageError("A NoOp cannot write an auction")
+            if not isinstance(snapshot, auction.Auction):
+                raise TypeError("Expected an Auction snapshot")
+            if snapshot.auction_id != self._command.auction_id:
+                raise StorageError("Auction write does not match the current log mutation")
+            rows.put_auction(snapshot)
+            self._wrote_auction = True
+
+    def get_request(self, request_id: str) -> RecordedRequest | None:
+        with self._active_rows() as rows:
+            return rows.get_request(request_id)
+
+    def put_request(self, request_id: str, record: RecordedRequest) -> None:
+        with self._active_rows() as rows:
+            if self._command is None or request_id != self._command.request_id:
+                raise StorageError("Request mapping does not match the current log mutation")
+            if not isinstance(record, RecordedRequest):
+                raise TypeError("Expected a RecordedRequest")
+            if _outcome_index(request_id, record.result) != self._index:
+                raise StorageError("Original outcome does not match the current log index")
+            rows.put_request(request_id, record)
+
+
+def _apply_entry(rows: _AuctionRows, entry: cluster.LogEntry, state_machine: StateMachine) -> None:
+    index = entry.log_index
+    if rows.get_result(index) is not None:
+        raise StorageError(f"Result already exists for unapplied log index {index}")
+
+    command_type = entry.WhichOneof("command")
+    command = None if command_type == "no_op" else getattr(entry, command_type)
+    original = None
+    if command is not None:
+        try:
+            _validate_nonblank_text(command.request_id, "request ID")
+        except (TypeError, ValueError) as exc:
+            raise StorageError(f"Invalid persisted mutation at index {index}: {exc}") from exc
+        original = rows.get_request(command.request_id)
+        if original is not None and original.result.committed_log_index >= index:
+            raise StorageError(f"Original result for index {index} is not from an earlier application")
+
+    transaction = _ApplicationTransaction(rows, index, command)
+    # Protobufs are mutable; keep the persisted entry separate from the callback input.
+    callback_entry = cluster.LogEntry()
+    callback_entry.CopyFrom(entry)
+    try:
+        outcome = state_machine.apply(callback_entry, transaction)
+    finally:
+        transaction._close()
+    transaction._check_success()
+
+    if command is None:
+        if outcome is not None:
+            raise StorageError("A NoOp cannot return a client result")
+        return
+    if not isinstance(outcome, auction.ClientResult):
+        raise StorageError(f"Mutation at index {index} must return a ClientResult")
+    if transaction._wrote_auction and (original is not None or outcome.code != auction.RESULT_CODE_OK):
+        raise StorageError("A rejected or repeated mutation cannot modify auction state")
+
+    if original is None:
+        # put_request already inserted both rows. Verify instead of inserting again.
+        persisted = rows.get_result(index)
+        if persisted is None or persisted != outcome:
+            raise StorageError(f"Returned result at index {index} does not match its recorded original")
+    else:
+        try:
+            rows.put_result(index, outcome)
+        except (TypeError, ValueError) as exc:
+            raise StorageError(f"Invalid application outcome at index {index}: {exc}") from exc
+
+
 class SQLiteStorage:
     """Configure a node database; use create() to provision or open() to reopen."""
 
@@ -694,6 +809,29 @@ class SQLiteStorage:
                 if entry is not None and entry.WhichOneof("command") != "no_op":
                     raise StorageError(f"Missing result for applied mutation at index {index}")
             return result
+
+    def apply_next_committed(self, state_machine: StateMachine) -> int | None:
+        """Apply one entry durably; return its index, or None if no entry is ready."""
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            log = _RaftLog(connection)
+            progress = log.progress()
+            if progress.last_applied == progress.commit_index:
+                return None
+
+            index = progress.last_applied + 1
+            entry = log.entry_at(index)
+            if entry is None:
+                raise StorageError(f"Missing next committed log entry at index {index}")
+            _apply_entry(_AuctionRows(connection), entry, state_machine)
+
+            updated = connection.execute(
+                "UPDATE replication_progress SET last_applied = ? WHERE id = 1 AND last_applied = ?",
+                (index, progress.last_applied),
+            )
+            if updated.rowcount != 1:
+                raise StorageError(f"Could not advance application progress to index {index}")
+        return index
 
     def advance_commit(self, through_index: int) -> None:
         """Durably advance the local commit watermark; ignore valid stale or repeated indexes."""
