@@ -593,6 +593,8 @@ class _AuctionRows:
         if result.code == auction.RESULT_CODE_ID_CONFLICT:
             if outcome_index != index:
                 raise ValueError("ID_CONFLICT must refer to its own log index")
+            if _same_mutation(command, original.command):
+                raise ValueError("Exact retry cannot return ID_CONFLICT")
         elif not _same_mutation(command, original.command) or result != original.result:
             raise ValueError("A replay must preserve the original command and result")
 
@@ -697,6 +699,15 @@ def _apply_entry(rows: _AuctionRows, entry: cluster.LogEntry, state_machine: Sta
         persisted = rows.get_result(index)
         if persisted is None or persisted != outcome:
             raise StorageError(f"Returned result at index {index} does not match its recorded original")
+        if persisted.code == auction.RESULT_CODE_OK:
+            # Compare only a new outcome: a historical replay keeps its original snapshot.
+            staged = rows.get_auction(command.auction_id)
+            if staged is None:
+                raise StorageError(f"Missing staged auction {command.auction_id!r} for success at index {index}")
+            if persisted.auction != staged:
+                raise StorageError(
+                    f"Successful result at index {index} does not match the staged auction {command.auction_id!r}"
+                )
     else:
         try:
             rows.put_result(index, outcome)

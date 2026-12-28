@@ -273,6 +273,41 @@ def test_later_results_must_preserve_original_or_have_conflict_index(bid_log: SQ
         assert rows.get_result(3) is None
 
 
+@pytest.mark.parametrize("difference", ["auction_id", "command", "bidder_id", "name", "name-presence"])
+def test_different_defined_payload_requires_conflict(
+    storage: SQLiteStorage, path: Path, difference: str
+) -> None:
+    command = bid()
+    later = cluster.LogEntry(log_index=2, term=1, bid=command)
+    if difference == "auction_id":
+        later.bid.auction_id = "A002"
+    elif difference == "command":
+        later.close.CopyFrom(auction.CloseRequest(request_id="r1", auction_id=command.auction_id))
+    elif difference == "bidder_id":
+        later.bid.bidder_id = "3bb96a2e-7f74-4d00-9d5e-d783500016b7"
+    elif difference == "name":
+        later.bid.bidder_name = "bob"
+    else:
+        # A legacy absent optional field and an explicitly present default differ.
+        command.ClearField("bidder_name")
+        later.bid.bidder_name = ""
+    storage.append_entries([cluster.LogEntry(log_index=1, term=1, bid=command), later])
+    storage.advance_commit(2)
+    original = RecordedRequest(command, result(1, code=auction.RESULT_CODE_NOT_FOUND))
+    conflict = result(2, code=auction.RESULT_CODE_ID_CONFLICT)
+    with application(storage) as rows:
+        rows.put_request("r1", original)
+        with pytest.raises(ValueError, match="preserve the original command and result"):
+            rows.put_result(2, original.result)
+        rows.put_result(2, conflict)
+    mark_applied(path, 2)
+
+    reopened = SQLiteStorage.open(path)
+    assert reopened.result_at(2) == conflict
+    assert reopened.result_at(1) == original.result
+    assert reopened.recorded_request("r1") == original
+
+
 @pytest.mark.parametrize("code", [
     auction.RESULT_CODE_UNSPECIFIED, auction.RESULT_CODE_INVALID_INPUT,
     auction.RESULT_CODE_STILL_OPEN, auction.RESULT_CODE_NO_BIDS,
@@ -454,6 +489,7 @@ def test_reader_sees_neither_uncommitted_mapping_nor_uncommitted_result(
         class Machine:
             def apply(self, entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
                 assert entry.log_index == 1
+                tx.put_auction(expected.result.auction)
                 tx.put_request("r1", expected)
                 assert tx.get_request("r1") == expected
                 assert executor.submit(read).result(timeout=10) == (None, None)

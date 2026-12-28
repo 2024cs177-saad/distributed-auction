@@ -64,13 +64,16 @@ def laptop(amount: int = 60_000) -> auction.Auction:
 
 
 def outcome(entry: cluster.LogEntry, code: int) -> auction.ClientResult:
+    command = getattr(entry, entry.WhichOneof("command"))
     return auction.ClientResult(
-        code=code, request_id=entry.bid.request_id, committed_log_index=entry.log_index
+        code=code, request_id=command.request_id, committed_log_index=entry.log_index
     )
 
 
 def accept(entry: cluster.LogEntry, transaction: AuctionTransaction) -> auction.ClientResult:
     snapshot = laptop(entry.bid.amount_lkr)
+    snapshot.highest_bidder_id = entry.bid.bidder_id
+    snapshot.highest_bidder_name = entry.bid.bidder_name
     response = outcome(entry, auction.RESULT_CODE_OK)
     response.auction.CopyFrom(snapshot)
     transaction.put_auction(snapshot)
@@ -127,6 +130,169 @@ def test_apply_accepted_mutation_once_and_preserve_log_hard_state_and_commit(
     assert reopened.load_hard_state() == state
     assert table_counts(path) == (1, 1, 1)
     assert reopened.apply_next_committed(CallbackMachine(unexpected_call)) is None
+
+
+@pytest.mark.parametrize(("changes", "error", "message"), [
+    ({"highest_bid_lkr": 70_000}, StorageError, "does not match the staged auction"),
+    ({"highest_bidder_id": "3bb96a2e-7f74-4d00-9d5e-d783500016b7"},
+     StorageError, "does not match the staged auction"),
+    ({"highest_bidder_name": "Alice"}, StorageError, "does not match the staged auction"),
+    ({"status": auction.AUCTION_STATUS_CLOSED}, StorageError, "does not match the staged auction"),
+    (None, StorageError, "does not match the staged auction"),
+    ({"auction_id": "wrong"}, ValueError, "does not match the mutation's auction"),
+])
+def test_inconsistent_success_rolls_back_auction_and_outcome(
+    storage: SQLiteStorage, path: Path, changes: dict | None, error: type[Exception], message: str
+) -> None:
+    entries = (bid(1), bid(2, "next", 65_000))
+    storage.append_entries(entries)
+    storage.advance_commit(2)
+    assert storage.apply_next_committed(CallbackMachine(accept)) == 1
+    original = storage.recorded_request("r1")
+
+    def inconsistent(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
+        tx.put_auction(laptop(65_000))
+        response = outcome(entry, auction.RESULT_CODE_OK)
+        response.auction.CopyFrom(laptop(65_000))
+        if changes is None:
+            for field in ("highest_bid_lkr", "highest_bidder_id", "highest_bidder_name"):
+                response.auction.ClearField(field)
+        else:
+            for field, value in changes.items():
+                setattr(response.auction, field, value)
+        tx.put_request("next", RecordedRequest(entry.bid, response))
+        return response
+
+    with pytest.raises(error, match=message):
+        storage.apply_next_committed(CallbackMachine(inconsistent))
+
+    reopened = SQLiteStorage.open(path)
+    assert reopened.auction_snapshot("A001") == AuctionSnapshot(laptop(), 1)
+    assert reopened.progress() == LogProgress(2, 1, 2, 1)
+    assert reopened.entries_from(1, limit=2) == entries
+    assert reopened.recorded_request("r1") == original
+    assert reopened.result_at(1) == original.result
+    assert reopened.recorded_request("next") is None
+    assert reopened.result_at(2) is None
+    assert table_counts(path) == (1, 1, 1)
+    assert reopened.apply_next_committed(CallbackMachine(accept)) == 2
+    assert reopened.auction_snapshot("A001") == AuctionSnapshot(laptop(65_000), 2)
+
+
+@pytest.mark.parametrize(("omit_row", "error", "message"), [
+    (True, StorageError, "Missing staged auction"),
+    (False, ValueError, "must include an auction snapshot"),
+])
+def test_success_requires_both_auction_row_and_result_snapshot(
+    committed_bid: SQLiteStorage, path: Path, omit_row: bool, error: type[Exception], message: str
+) -> None:
+    def incomplete(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
+        response = outcome(entry, auction.RESULT_CODE_OK)
+        if omit_row:
+            response.auction.CopyFrom(laptop())
+        else:
+            tx.put_auction(laptop())
+        tx.put_request("r1", RecordedRequest(entry.bid, response))
+        return response
+
+    with pytest.raises(error, match=message):
+        committed_bid.apply_next_committed(CallbackMachine(incomplete))
+    assert_bids_rolled_back(path)
+
+
+def test_exact_retry_cannot_be_persisted_as_conflict(storage: SQLiteStorage, path: Path) -> None:
+    retry = bid(2)
+    retry.term = 2
+    retry.logical_clock = 50
+    retry.bid.MergeFromString(b"\xa0\x06\x01")  # Unknown protobuf field 100, varint 1.
+    storage.append_entries([bid(1), retry])
+    storage.advance_commit(2)
+    assert storage.apply_next_committed(CallbackMachine(accept)) == 1
+    original = storage.recorded_request("r1")
+
+    with pytest.raises(StorageError, match="Exact retry cannot return ID_CONFLICT") as caught:
+        storage.apply_next_committed(CallbackMachine(
+            lambda entry, tx: outcome(entry, auction.RESULT_CODE_ID_CONFLICT)
+        ))
+    assert isinstance(caught.value.__cause__, ValueError)
+
+    reopened = SQLiteStorage.open(path)
+    assert reopened.progress() == LogProgress(2, 2, 2, 1)
+    assert reopened.auction_snapshot("A001") == AuctionSnapshot(laptop(), 1)
+    assert reopened.recorded_request("r1") == original
+    assert reopened.result_at(1) == original.result
+    assert reopened.result_at(2) is None
+    assert table_counts(path) == (1, 1, 1)
+    assert reopened.apply_next_committed(CallbackMachine(lambda entry, tx: tx.get_request("r1").result)) == 2
+    assert reopened.result_at(2) == original.result
+    assert reopened.result_at(2).committed_log_index == 1
+
+
+def test_historical_retries_keep_original_snapshots_and_rejections(
+    storage: SQLiteStorage, path: Path
+) -> None:
+    created = auction.Auction(
+        auction_id="A001", item_name="Laptop", starting_price_lkr=50_000,
+        status=auction.AUCTION_STATUS_OPEN,
+    )
+    alice = laptop(70_000)
+    alice.highest_bidder_id = "3bb96a2e-7f74-4d00-9d5e-d783500016b7"
+    alice.highest_bidder_name = "Alice"
+    closed = auction.Auction()
+    closed.CopyFrom(alice)
+    closed.status = auction.AUCTION_STATUS_CLOSED
+    entries = [
+        cluster.LogEntry(log_index=1, term=1, create=auction.CreateRequest(
+            request_id="create", auction_id="A001", item_name="Laptop", starting_price_lkr=50_000,
+        )),
+        bid(2), bid(3, "alice", 70_000), bid(4),
+        cluster.LogEntry(log_index=5, term=1, close=auction.CloseRequest(
+            request_id="close", auction_id="A001",
+        )),
+        bid(6), bid(7, "rejected", 75_000), bid(8, "rejected", 75_000),
+    ]
+    entries[2].bid.bidder_id = alice.highest_bidder_id
+    entries[2].bid.bidder_name = alice.highest_bidder_name
+    storage.append_entries(entries)
+    storage.advance_commit(len(entries))
+
+    def script(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
+        command = getattr(entry, entry.WhichOneof("command"))
+        index = entry.log_index
+        if index in (4, 6, 8):
+            return tx.get_request(command.request_id).result
+        if index in (2, 3):
+            return accept(entry, tx)
+        if index == 7:
+            response = outcome(entry, auction.RESULT_CODE_AUCTION_CLOSED)
+        else:
+            snapshot = created if index == 1 else closed
+            response = outcome(entry, auction.RESULT_CODE_OK)
+            response.auction.CopyFrom(snapshot)
+            tx.put_auction(snapshot)
+        tx.put_request(command.request_id, RecordedRequest(command, response))
+        return response
+
+    machine = CallbackMachine(script)
+    for index in range(1, len(entries) + 1):
+        assert storage.apply_next_committed(machine) == index
+
+    reopened = SQLiteStorage.open(path)
+    assert reopened.result_at(1).auction == created
+    assert not reopened.result_at(1).auction.HasField("highest_bid_lkr")
+    assert reopened.result_at(3).auction == alice
+    assert reopened.result_at(5).auction == closed
+    assert reopened.auction_snapshot("A001") == AuctionSnapshot(closed, 8)
+    bob = reopened.result_at(2)
+    assert bob.auction == laptop()
+    assert bob.committed_log_index == 2
+    assert reopened.result_at(4) == reopened.result_at(6) == bob
+    assert reopened.recorded_request("r1") == RecordedRequest(entries[1].bid, bob)
+    rejected = reopened.result_at(7)
+    assert rejected.code == auction.RESULT_CODE_AUCTION_CLOSED
+    assert not rejected.HasField("auction")
+    assert reopened.result_at(8) == rejected
+    assert reopened.recorded_request("rejected").result == rejected
 
 
 def test_repeated_application_preserves_originals_and_persists_later_outcomes(
