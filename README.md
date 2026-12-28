@@ -6,7 +6,7 @@ This academic project designs a fault-tolerant auction for concurrent clients. C
 
 The bid contract identifies bidders by a full UUID generated once per client profile and reused across sessions. A user-selected display name can be shared by different bidders. The planned CLI presents winners as `Winner: Bob (A82F91BC...)`; the short prefix is for display only. See [bidder identity and winner display](docs/INTERFACES.md#bidder-identity-and-winner-display).
 
-**Current status: Phase 1 foundation.** The protobuf schemas, Python interfaces, example configurations, and contract tests are present. The auction, consensus, storage, clients, and deployment are not operational.
+**Current status: SQLite storage completed and tested locally.** The protobuf schemas, Python interfaces, and example configurations are present. Per-node storage has tests for durable Raft state, atomic auction application with scripted callbacks, crash recovery, and concurrency. The full distributed auction service is still under development: replication, consensus, the production state machine, clients, and deployment are not yet integrated.
 
 The design uses one Python process per replica, unary gRPC/protobuf, a custom Raft-style replicated state machine, SQLite per node, and Lamport clocks for tracing. A three-node cluster needs two nodes for a majority; the recommended five-node demonstration needs three. Docker Compose is planned alongside native Python processes. The five planned fault demonstrations cover leader crash during writes, partitions and healing, clock skew, follower restart, and conflicting bids.
 
@@ -33,13 +33,13 @@ Contract tests check schemas, imports, serialization, example configurations, an
 ## Repository and workflow
 
 - [proto/](proto/): versioned wire contracts.
-- [src/](src/): shared Python interfaces and server placeholders.
+- [src/](src/): SQLite storage, shared Python interfaces, and server integration placeholders.
 - [client/](client/): CLI and workload runner placeholders.
 - [configs/](configs/): three-node and five-node examples.
 - [scripts/](scripts/): protobuf generation.
-- [tests/](tests/): contract tests and planned unit, integration, and fault tests.
+- [tests/](tests/): contract tests, storage unit and integration tests, and planned distributed fault tests.
 - [docs/](docs/): architecture, interface semantics, ownership, development, testing, and decision records.
 
 Review the foundation on `feature/project-foundation` before integration into `dev`. A plain clone checks out the remote's default branch (`main`), not `dev`. After the foundation PR merges, new members can clone with `--branch dev` and check out their assigned feature branch; existing members should fetch and merge `origin/dev` into their feature branch to preserve their work and commit history. See [branch setup](docs/DEVELOPMENT.md#branch-setup-after-the-foundation-pr-merges) for both cases. Members work on their own branches and open PRs into `dev`.
 
-[Architecture](docs/ARCHITECTURE.md) · [Interfaces](docs/INTERFACES.md) · [Team responsibilities](docs/TEAM_RESPONSIBILITIES.md) · [Development](docs/DEVELOPMENT.md) · [Test plan](docs/TEST_PLAN.md) · [Decisions](docs/DECISIONS.md)
+[Architecture](docs/ARCHITECTURE.md) · [Storage](docs/STORAGE.md) · [Interfaces](docs/INTERFACES.md) · [Team responsibilities](docs/TEAM_RESPONSIBILITIES.md) · [Development](docs/DEVELOPMENT.md) · [Test plan](docs/TEST_PLAN.md) · [Decisions](docs/DECISIONS.md)
