@@ -13,6 +13,8 @@ from tests.unit.fakes import (
     FakeFailureMonitor,
     FakeHardStateStore,
     FakeLogicalClock,
+    FakeNetwork,
+    FakePeerTransport,
     FakeReplication,
 )
 
@@ -39,6 +41,7 @@ class Voter:
             replication=self.log,
             clock=FakeLogicalClock(),
             monitor=self.monitor,
+            transport=FakePeerTransport("n1", FakeNetwork()),
         )
 
     def ask(
