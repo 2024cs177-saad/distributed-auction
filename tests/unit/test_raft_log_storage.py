@@ -199,6 +199,24 @@ def test_range_does_not_hide_log_gaps(storage: SQLiteStorage, path: Path) -> Non
         snapshot(storage)
 
 
+@pytest.mark.parametrize("missing_index", [1, 2, 4], ids=["first", "committed", "uncommitted"])
+def test_open_rejects_log_gaps_without_changing_data(
+    populated: SQLiteStorage, path: Path, missing_index: int
+) -> None:
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("UPDATE hard_state SET current_term = 7, voted_for = 'n2'")
+        conn.execute("DELETE FROM raft_log WHERE log_index = ?", (missing_index,))
+        log_before = conn.execute("SELECT * FROM raft_log ORDER BY log_index").fetchall()
+
+    with pytest.raises(StorageError, match="Raft log.*contiguous"):
+        SQLiteStorage.open(path)
+
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT * FROM raft_log ORDER BY log_index").fetchall() == log_before
+        assert conn.execute("SELECT * FROM hard_state").fetchall() == [(1, 7, "n2")]
+        assert conn.execute("SELECT * FROM replication_progress").fetchall() == [(1, 3, 2)]
+
+
 @pytest.mark.parametrize("end", [4, 7])
 def test_replace_suffix_preserves_prefix_and_progress(
     populated: SQLiteStorage, path: Path, end: int

@@ -268,6 +268,26 @@ def test_open_does_not_change_an_existing_non_wal_database(database: Path) -> No
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
 
 
+@pytest.mark.parametrize("database_state", ["valid", "wrong-version", "non-wal", "missing"])
+def test_direct_construction_cannot_bypass_lifecycle(tmp_path: Path, database_state: str) -> None:
+    path = tmp_path / "node" / "auction.sqlite3"
+    if database_state != "missing":
+        SQLiteStorage.create(path)
+        with closing(sqlite3.connect(path)) as conn:
+            if database_state == "wrong-version":
+                conn.execute("PRAGMA user_version = 2")
+            if database_state == "non-wal":
+                assert conn.execute("PRAGMA journal_mode = DELETE").fetchone() == ("delete",)
+
+    storage = SQLiteStorage(path)
+    with pytest.raises(StorageError, match=r"SQLiteStorage\.create\(\).*SQLiteStorage\.open\(\)"):
+        storage.load_hard_state()
+    with pytest.raises(StorageError, match=r"SQLiteStorage\.create\(\).*SQLiteStorage\.open\(\)"):
+        storage.advance_commit(0)
+    if database_state == "missing":
+        assert not path.parent.exists()
+
+
 def test_open_rejects_invalid_progress_above_tail(database: Path) -> None:
     with closing(sqlite3.connect(database)) as conn, conn:
         conn.execute("UPDATE replication_progress SET commit_index = 1")
@@ -331,6 +351,8 @@ def test_failed_initialization_rolls_back_schema_seed_rows_and_version(
         assert conn.execute("PRAGMA user_version").fetchone() == (0,)
     with pytest.raises(StorageError, match="schema version 0"):
         SQLiteStorage.open(path)
+    with pytest.raises(StorageError, match=r"SQLiteStorage\.open\(\)"):
+        SQLiteStorage(path).load_hard_state()
 
 
 def test_lifecycle_closes_connections_on_success_and_failed_validation(

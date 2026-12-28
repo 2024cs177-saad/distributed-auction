@@ -705,7 +705,7 @@ def _apply_entry(rows: _AuctionRows, entry: cluster.LogEntry, state_machine: Sta
 
 
 class SQLiteStorage:
-    """Configure a node database; use create() to provision or open() to reopen."""
+    """Configure a node database; operations require successful create() or open()."""
 
     def __init__(self, database_path: str | Path, *, timeout_seconds: float = 5.0) -> None:
         if not isinstance(database_path, (str, Path)):
@@ -727,6 +727,7 @@ class SQLiteStorage:
         if self._path.is_dir():
             raise ValueError("database_path must identify a file, not a directory")
         self._timeout_seconds = float(timeout_seconds)
+        self._ready = False
 
     @classmethod
     def create(cls, database_path: str | Path, *, timeout_seconds: float = 5.0) -> "SQLiteStorage":
@@ -740,11 +741,12 @@ class SQLiteStorage:
         except OSError as exc:
             raise StorageError(f"Cannot provision database {storage._path}: {exc}") from exc
 
-        with storage._connection() as connection:
+        with storage._connect() as connection:
             journal_mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()
             if journal_mode != ("wal",):
                 raise StorageError(f"Cannot enable WAL for {storage._path}")
             storage._initialize_schema(connection)
+        storage._ready = True
         return storage
 
     @classmethod
@@ -752,8 +754,9 @@ class SQLiteStorage:
         """Validate an existing database without creating or repairing it."""
         storage = cls(database_path, timeout_seconds=timeout_seconds)
         storage._require_strict_support()
-        with storage._connection() as connection:
+        with storage._connect() as connection:
             storage._validate_existing(connection)
+        storage._ready = True
         return storage
 
     def load_hard_state(self) -> HardState:
@@ -802,10 +805,20 @@ class SQLiteStorage:
             return AuctionSnapshot(snapshot, progress.last_applied)
 
     def recorded_request(self, request_id: str) -> RecordedRequest | None:
-        """Read the original command and outcome from one local snapshot."""
+        """Read the original applied command and outcome from one local snapshot."""
         with self._connection() as connection, connection:
             connection.execute("BEGIN")
-            return _AuctionRows(connection).get_request(request_id)
+            record = _AuctionRows(connection).get_request(request_id)
+            applied = _RaftLog(connection).progress().last_applied
+            if record is not None:
+                # get_request() verifies that the outcome index matches the mapping.
+                index = record.result.committed_log_index
+                if index > applied:
+                    raise StorageError(
+                        f"Invalid recorded request {request_id!r}: original log index {index} "
+                        f"exceeds last_applied={applied}"
+                    )
+            return record
 
     def result_at(self, index: int) -> auction.ClientResult | None:
         """Return the outcome at an applied log index, including a replay if present."""
@@ -920,6 +933,14 @@ class SQLiteStorage:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
+        """Give storage operations access only after a successful lifecycle operation."""
+        if not self._ready:
+            raise StorageError("Use SQLiteStorage.create() or SQLiteStorage.open() before database operations")
+        with self._connect() as connection:
+            yield connection
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         """Provide a configured connection and explicitly close it at operation exit."""
         uri = self._path.as_uri() + "?mode=rw"
         try:
@@ -971,3 +992,13 @@ class SQLiteStorage:
 
             self._read_hard_state(connection)
             _RaftLog(connection).progress()
+
+            # An uncompacted log has unique positive indexes starting at 1.
+            count, first, last = connection.execute(
+                "SELECT COUNT(*), MIN(log_index), MAX(log_index) FROM raft_log"
+            ).fetchone()
+            if count and (first != 1 or count != last):
+                raise StorageError(
+                    f"Raft log is not contiguous from index 1 in {self._path}: "
+                    f"{count} entries, first index {first}, last index {last}"
+                )

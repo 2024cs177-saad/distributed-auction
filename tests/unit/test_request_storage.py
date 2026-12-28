@@ -10,7 +10,7 @@ import pytest
 
 from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
-from src.contracts import Mutation, RecordedRequest, StorageError
+from src.contracts import AuctionTransaction, Mutation, RecordedRequest, StorageError
 from src.storage import SQLiteStorage, _AuctionRows
 
 _BIDDER = "a82f91bc-87e6-4b86-9244-d2d2eab00948"
@@ -78,6 +78,57 @@ def test_unknown_request_and_unapplied_results_are_absent(bid_log: SQLiteStorage
     with application(bid_log) as rows:
         assert rows.get_request("missing") is None
         assert rows.get_result(1) is None
+
+
+def test_public_lookup_rejects_original_above_applied_index(bid_log: SQLiteStorage) -> None:
+    with application(bid_log) as rows:
+        rows.put_request("r1", RecordedRequest(bid(), result(1)))
+
+    assert bid_log.result_at(1) is None
+    with pytest.raises(StorageError, match="original log index 1.*last_applied=0"):
+        bid_log.recorded_request("r1")
+
+
+@pytest.mark.parametrize(("sql", "message"), [
+    ("DELETE FROM replication_progress", "replication_progress singleton"),
+    ("UPDATE replication_progress SET commit_index = 5", "Invalid replication progress"),
+])
+def test_public_lookup_detects_invalid_progress(
+    bid_log: SQLiteStorage, path: Path, sql: str, message: str
+) -> None:
+    with application(bid_log) as rows:
+        rows.put_request("r1", RecordedRequest(bid(), result(1)))
+    mark_applied(path, 1)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(sql)
+
+    for request_id in ("r1", "unknown"):
+        with pytest.raises(StorageError, match=message):
+            bid_log.recorded_request(request_id)
+
+
+def test_public_lookup_checks_progress_in_the_request_snapshot(
+    bid_log: SQLiteStorage, path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = RecordedRequest(bid(), result(1))
+    with application(bid_log) as rows:
+        rows.put_request("r1", expected)
+
+    get_request = _AuctionRows.get_request
+
+    def read_then_commit_progress(rows: _AuctionRows, request_id: str) -> RecordedRequest | None:
+        record = get_request(rows, request_id)
+        assert record == expected
+        # A second SQLite connection commits while the reader's snapshot is open.
+        mark_applied(path, 1)
+        return record
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_AuctionRows, "get_request", read_then_commit_progress)
+        with pytest.raises(StorageError, match="original log index 1.*last_applied=0"):
+            bid_log.recorded_request("r1")
+
+    assert SQLiteStorage.open(path).recorded_request("r1") == expected
 
 
 @pytest.mark.parametrize(
@@ -398,9 +449,15 @@ def test_reader_sees_neither_uncommitted_mapping_nor_uncommitted_result(
             rows = _AuctionRows(conn)
             return rows.get_request("r1"), rows.get_result(1)
 
+    expected = RecordedRequest(bid(), result(1))
     with ThreadPoolExecutor(max_workers=1) as executor:
-        with application(bid_log) as rows:
-            rows.put_request("r1", RecordedRequest(bid(), result(1)))
-            assert rows.get_result(1) == result(1)
-            assert executor.submit(read).result(timeout=10) == (None, None)
-    assert bid_log.recorded_request("r1") == RecordedRequest(bid(), result(1))
+        class Machine:
+            def apply(self, entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
+                assert entry.log_index == 1
+                tx.put_request("r1", expected)
+                assert tx.get_request("r1") == expected
+                assert executor.submit(read).result(timeout=10) == (None, None)
+                return expected.result
+
+        assert bid_log.apply_next_committed(Machine()) == 1
+    assert bid_log.recorded_request("r1") == expected
