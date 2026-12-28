@@ -3,8 +3,9 @@
 from collections.abc import Sequence
 from threading import Lock
 
+from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
-from src.contracts import LogProgress, MergeResult, StateMachine, StorageError
+from src.contracts import AuctionSnapshot, LogProgress, MergeResult, RecordedRequest, StateMachine, StorageError
 from src.storage import SQLiteStorage, _RaftLog
 
 _MAX_LOG_COUNTER = 2**63 - 1  # Durable SQLite counters are signed 64-bit.
@@ -73,7 +74,7 @@ def _merge_scoped(
 
 
 class SQLiteReplication:
-    """Local log, commitment and application facade.
+    """SQLite-backed Replication implementation for one node.
 
     Route application for a node database through one facade. The application
     lock does not coordinate other instances or direct storage callers.
@@ -142,3 +143,14 @@ class SQLiteReplication:
                 if updated.last_applied <= progress.last_applied:
                     raise StorageError(f"Application did not advance past log index {progress.last_applied}")
                 progress = updated
+
+    def result_at(self, index: int) -> auction.ClientResult | None:
+        return self._storage.result_at(index)
+
+    def auction_snapshot(self, auction_id: str) -> AuctionSnapshot:
+        """Return a coherent local snapshot, without establishing read authority."""
+        return self._storage.auction_snapshot(auction_id)
+
+    def recorded_request(self, request_id: str) -> RecordedRequest | None:
+        """Return the original applied outcome from this replica's local state."""
+        return self._storage.recorded_request(request_id)

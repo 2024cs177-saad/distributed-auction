@@ -10,10 +10,12 @@ import pytest
 
 from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
-from src.contracts import AuctionTransaction, LogProgress, MergeResult, RecordedRequest, StateMachine, StorageError
+from src.contracts import (
+    AuctionSnapshot, AuctionTransaction, LogProgress, MergeResult, RecordedRequest, StateMachine, StorageError,
+)
 from src.replication import SQLiteReplication
 from src.storage import SQLiteStorage
-from tests.integration.storage_scenarios import AUCTION_ID, ScriptedMachine, accept_bid, bid, outcome
+from tests.integration.storage_scenarios import AUCTION_ID, ScriptedMachine, accept_bid, accepted, bid, outcome
 
 _MAX_COUNTER = 2**63 - 1
 
@@ -669,3 +671,166 @@ def test_commitment_can_advance_between_entries_without_extending_application_ta
             resume.set()
         assert worker.result(timeout=10) is None
     assert replication.progress() == LogProgress(5, 2, 4, 2)
+
+
+def test_local_reads_on_empty_log(replication: SQLiteReplication) -> None:
+    assert replication.result_at(1) is None
+    assert replication.result_at(_MAX_COUNTER) is None
+    assert replication.auction_snapshot(AUCTION_ID) == AuctionSnapshot(None, 0)
+    assert replication.recorded_request("unknown") is None
+    assert replication.progress() == LogProgress(0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("index", [0, -1, True, False, 1.0, "1", _MAX_COUNTER + 1])
+def test_result_read_rejects_invalid_index(replication: SQLiteReplication, index: object) -> None:
+    with pytest.raises(ValueError, match="result index"):
+        replication.result_at(index)
+
+
+@pytest.mark.parametrize(("value", "error"), [("", ValueError), (" \t", ValueError), (42, TypeError)])
+def test_local_reads_preserve_id_validation(
+    replication: SQLiteReplication, value: object, error: type[Exception]
+) -> None:
+    with pytest.raises(error, match="auction ID"):
+        replication.auction_snapshot(value)
+    with pytest.raises(error, match="request ID"):
+        replication.recorded_request(value)
+
+
+def test_applied_reads_preserve_outcomes_and_detach_messages(storage: SQLiteStorage, path: Path) -> None:
+    created = auction.Auction(
+        auction_id=AUCTION_ID, item_name="Laptop", starting_price_lkr=50_000, status=auction.AUCTION_STATUS_OPEN,
+    )
+    create = cluster.LogEntry(log_index=1, term=2, create=auction.CreateRequest(
+        request_id="create", auction_id=AUCTION_ID, item_name="Laptop", starting_price_lkr=50_000,
+    ))
+    original, retry, conflict, low = (
+        bid(2, "bid", 60_000), bid(3, "bid", 60_000), bid(4, "bid", 65_000), bid(5, "low", 55_000),
+    )
+    create_result = auction.ClientResult(
+        request_id="create", committed_log_index=1, code=auction.RESULT_CODE_OK, auction=created,
+    )
+    original_result = accepted(original)
+    conflict_result = outcome(conflict, auction.RESULT_CODE_ID_CONFLICT)
+    low_result = outcome(low, auction.RESULT_CODE_BID_TOO_LOW)
+    seen: list[int] = []
+
+    def script(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult | None:
+        seen.append(entry.log_index)
+        match entry.log_index:
+            case 1:
+                tx.put_auction(created)
+                tx.put_request("create", RecordedRequest(entry.create, create_result))
+                return create_result
+            case 2:
+                return accept_bid(entry, tx)
+            case 3:
+                return tx.get_request("bid").result
+            case 4:
+                return conflict_result
+            case 5:
+                tx.put_request("low", RecordedRequest(entry.bid, low_result))
+                return low_result
+            case 6:
+                return None
+        pytest.fail(f"Unexpected application of index {entry.log_index}")
+
+    machine = ScriptedMachine(script)
+    replication = SQLiteReplication(storage, machine)
+    entries = (create, original, retry, conflict, low, noop(6, 2), bid(7, "pending", 70_000), bid(8, "tail", 80_000))
+    replication.merge_entries(0, 0, entries)
+    replication.advance_commit(7)
+    replication.apply_committed(1)
+    snapshot = replication.auction_snapshot(AUCTION_ID)
+    assert snapshot == AuctionSnapshot(created, 1)
+    assert not snapshot.auction.HasField("highest_bid_lkr")
+    assert not snapshot.auction.HasField("highest_bidder_id")
+    assert not snapshot.auction.HasField("highest_bidder_name")
+
+    replication.apply_committed(4)
+    assert replication.auction_snapshot(AUCTION_ID) == AuctionSnapshot(original_result.auction, 4)
+    replication.apply_committed(5)
+    assert replication.auction_snapshot(AUCTION_ID) == AuctionSnapshot(original_result.auction, 5)
+    replication.apply_committed(6)
+    reopened = SQLiteReplication(SQLiteStorage.open(path), machine)
+    read_result = reopened.result_at(3)
+    assert read_result == original_result
+    assert read_result.committed_log_index == 2
+    read_result.ClearField("committed_log_index")
+    read_result.auction.highest_bid_lkr = 1
+    read_snapshot = reopened.auction_snapshot(AUCTION_ID)
+    assert read_snapshot == AuctionSnapshot(original_result.auction, 6)
+    read_snapshot.auction.ClearField("highest_bidder_name")
+    record = reopened.recorded_request("bid")
+    assert record == RecordedRequest(original.bid, original_result)
+    assert record.command.HasField("bidder_name")
+    record.command.ClearField("bidder_name")
+    record.result.ClearField("auction")
+
+    assert tuple(reopened.result_at(i) for i in range(1, 10)) == (
+        create_result, original_result, original_result, conflict_result, low_result, None, None, None, None,
+    )
+    assert reopened.auction_snapshot(AUCTION_ID) == AuctionSnapshot(original_result.auction, 6)
+    assert reopened.auction_snapshot("missing") == AuctionSnapshot(None, 6)
+    assert reopened.recorded_request("create") == RecordedRequest(create.create, create_result)
+    assert reopened.recorded_request("bid") == RecordedRequest(original.bid, original_result)
+    assert reopened.recorded_request("low") == RecordedRequest(low.bid, low_result)
+    assert reopened.recorded_request("pending") is None
+    assert reopened.recorded_request("tail") is None
+    assert reopened.progress() == LogProgress(8, 2, 7, 6)
+    assert reopened.entries_from(1, limit=8) == entries
+    assert seen == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.parametrize(("sql", "message"), [
+    ("UPDATE replication_progress SET last_applied = 0", "exceeds last_applied"),
+    ("DELETE FROM applied_results", "Missing original applied result"),
+])
+def test_local_reads_propagate_persisted_request_errors(
+    storage: SQLiteStorage, path: Path, sql: str, message: str
+) -> None:
+    replication = SQLiteReplication(storage, ScriptedMachine(accept_bid))
+    replication.append_local(bid(1, "bid", 60_000))
+    replication.advance_commit(1)
+    replication.apply_committed(1)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(sql)
+    with pytest.raises(StorageError, match=message):
+        replication.recorded_request("bid")
+    if sql.startswith("DELETE"):
+        with pytest.raises(StorageError, match="Missing result for applied mutation"):
+            replication.result_at(1)
+
+
+def test_local_reads_remain_available_and_coherent_during_application(storage: SQLiteStorage) -> None:
+    staged = Event()
+    finish = Event()
+    original, later = bid(1, "first", 60_000), bid(2, "later", 70_000)
+
+    def script(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
+        result = accept_bid(entry, tx)
+        if entry.log_index == 2:
+            staged.set()
+            assert finish.wait(timeout=10)
+        return result
+
+    replication = SQLiteReplication(storage, ScriptedMachine(script))
+    replication.merge_entries(0, 0, (original, later))
+    replication.advance_commit(2)
+    replication.apply_committed(1)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        writer = executor.submit(replication.apply_committed, 2)
+        try:
+            assert staged.wait(timeout=10)
+            reads = executor.submit(lambda: (
+                replication.auction_snapshot(AUCTION_ID),
+                replication.result_at(2),
+                replication.recorded_request("later"),
+            ))
+            assert reads.result(timeout=5) == (AuctionSnapshot(accepted(original).auction, 1), None, None)
+        finally:
+            finish.set()
+        assert writer.result(timeout=10) is None
+    assert replication.auction_snapshot(AUCTION_ID) == AuctionSnapshot(accepted(later).auction, 2)
+    assert replication.result_at(2) == accepted(later)
+    assert replication.recorded_request("later") == RecordedRequest(later.bid, accepted(later))
