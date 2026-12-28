@@ -81,18 +81,35 @@ def test_starting_an_election_restarts_the_timer() -> None:
     assert not nodes.monitors["n1"].election_timeout_expired(nodes.time)
 
 
-def test_late_votes_from_an_earlier_term_are_ignored() -> None:
+def test_late_vote_from_an_earlier_term_is_ignored() -> None:
+    nodes = FakeCluster()
+    nodes.network.isolate("n3")
+    voter = nodes.nodes["n2"]
+
+    class SlowVoter:
+        def handle_request_vote(self, request):
+            response = voter.handle_request_vote(request)
+            nodes.hold_calls = True
+            nodes.time_out("n1")  # n1 moves to term 2 before this reply arrives.
+            return response
+
+    nodes.network.add_node("n2", SlowVoter())
+    nodes.time_out("n1")
+    assert voter.status().voted_for == "n1"
+    assert voter.status().current_term == 1
+    assert nodes.role("n1") == CANDIDATE
+    assert nodes.term("n1") == 2
+
+
+def test_vote_request_is_not_sent_after_the_election_is_over() -> None:
     nodes = FakeCluster()
     nodes.hold_calls = True
     nodes.time_out("n1")
-    first_election = nodes.held_calls
-    nodes.held_calls = []
-    nodes.time_out("n1")
-    nodes.held_calls = first_election
-    nodes.release_calls()  # Both peers say yes, but for term 1.
-    assert nodes.term("n2") == nodes.term("n3") == 1
-    assert nodes.role("n1") == CANDIDATE
-    assert nodes.term("n1") == 2
+    nodes.nodes["n1"].handle_request_vote(
+        cluster.RequestVoteRequest(term=2, candidate_id="n2")
+    )
+    nodes.release_calls()
+    assert nodes.term("n3") == 0  # n3 never heard about term 1.
 
 
 def test_repeated_yes_from_one_node_counts_once() -> None:

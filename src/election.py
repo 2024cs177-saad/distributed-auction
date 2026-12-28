@@ -84,6 +84,8 @@ class RaftConsensus:
         self._voted_for = saved.voted_for
         self._role = auction.NODE_ROLE_FOLLOWER
         self._leader_id: str | None = None
+        # Set while the disk cannot be trusted; the node then takes no part in consensus.
+        self._unsaved_term: int | None = None
         self._votes: set[str] = set()  # Who voted for this node in this term.
         # Leader only: the next entry to send, and the last entry known to be copied.
         self._next_index: dict[str, int] = {}
@@ -116,6 +118,7 @@ class RaftConsensus:
     def on_timer(self, now: float) -> None:
         """Call this often. Raises StorageError if local state cannot be saved or read."""
         with self._lock:
+            self._require_saved_state()
             if self._role == auction.NODE_ROLE_LEADER:
                 if now < self._next_heartbeat:
                     return
@@ -138,6 +141,7 @@ class RaftConsensus:
         self._validate_vote_request(request)
 
         with self._lock:
+            self._require_saved_state()
             self._monitor.record_peer_contact(request.candidate_id, self._now())
 
             # 2. Older term: the candidate is behind.
@@ -169,6 +173,7 @@ class RaftConsensus:
         self._validate_append_request(request)
 
         with self._lock:
+            self._require_saved_state()
             # A term has only one leader, so a second one is bad input too.
             if request.term == self._term and self._leader_id not in (None, request.leader_id):
                 raise ValueError(f"term {request.term} already has leader {self._leader_id}")
@@ -249,6 +254,8 @@ class RaftConsensus:
 
     def _ask_for_vote(self, peer_id: str, request: cluster.RequestVoteRequest) -> None:
         """Runs in the background, so problems are logged instead of raised."""
+        if not self._is_still(auction.NODE_ROLE_CANDIDATE, request.term):
+            return
         try:
             response = self._transport.request_vote(
                 peer_id, request, deadline=self._now() + self._rpc_deadline
@@ -284,6 +291,8 @@ class RaftConsensus:
 
     def _send_heartbeat(self, peer_id: str, request: cluster.AppendEntriesRequest) -> None:
         """Runs in the background, so problems are logged instead of raised."""
+        if not self._is_still(auction.NODE_ROLE_LEADER, request.term):
+            return
         try:
             response = self._transport.append_entries(
                 peer_id, request, deadline=self._now() + self._rpc_deadline
@@ -296,6 +305,11 @@ class RaftConsensus:
             logger.debug("no heartbeat reply from %s: %s", peer_id, error)
         except StorageError:
             logger.exception("could not save state after a heartbeat reply from %s", peer_id)
+
+    def _is_still(self, role: auction.NodeRole.ValueType, term: int) -> bool:
+        """Check just before sending, as things may change after a call is scheduled."""
+        with self._lock:
+            return self._role == role and self._term == term
 
     # The helpers below must be called with the lock held.
 
@@ -369,11 +383,31 @@ class RaftConsensus:
         """Save to disk first, so memory never claims something a restart would lose."""
         try:
             self._store.save_hard_state(HardState(term, voted_for))
-        except ValueError as error:
-            # The request was already validated, so memory and disk must disagree.
+        except (StorageError, ValueError) as error:
+            # Without a working disk this node must not lead, vote or start elections.
+            self._role = auction.NODE_ROLE_FOLLOWER
+            self._leader_id = None
+            self._votes = set()
+            if self._unsaved_term is None:  # Log once, not on every retry.
+                logger.error("%s stopped: cannot save term %d: %s", self._node_id, term, error)
+            self._unsaved_term = max(term, self._unsaved_term or 0)
+            if isinstance(error, StorageError):
+                raise
+            # The values were already validated, so memory and disk must disagree.
             raise StorageError(f"saved term or vote is inconsistent: {error}") from error
         self._term = term
         self._voted_for = voted_for
+        self._unsaved_term = None
+
+    def _require_saved_state(self) -> None:
+        """After a failed save, try again. Raises StorageError while the disk still fails."""
+        if self._unsaved_term is None:
+            return
+        # The failed save may still have reached the disk, so trust the disk, not memory.
+        saved = self._store.load_hard_state()
+        term = max(saved.term, self._unsaved_term)
+        self._save_hard_state(term, saved.voted_for if saved.term == term else None)
+        logger.info("%s can save again and is a follower in term %d", self._node_id, term)
 
     def _vote_response(self, *, granted: bool) -> cluster.RequestVoteResponse:
         # The gRPC adapter adds the logical clock when it sends the reply.

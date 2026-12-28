@@ -79,6 +79,35 @@ def test_new_leader_is_elected_when_heartbeats_stop_and_the_old_one_steps_down()
     assert nodes.stores["n1"].load_hard_state() == HardState(2, None)
 
 
+def test_scheduled_heartbeat_is_not_sent_after_losing_leadership() -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    nodes.hold_calls = True
+    nodes.heartbeat("n1")
+    nodes.nodes["n1"].handle_append_entries(append(term=2, leader="n2"))
+    nodes.monitors["n3"].expire()
+    nodes.release_calls()
+    assert nodes.monitors["n3"].election_timeout_expired(nodes.time)
+
+
+def test_heartbeat_from_an_earlier_term_is_not_sent_after_winning_again() -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    nodes.hold_calls = True
+    nodes.heartbeat("n1")
+    old_calls, nodes.held_calls = nodes.held_calls, []
+    nodes.hold_calls = False
+    nodes.network.isolate("n3")  # n3 stays in term 1, so it would accept them.
+    nodes.nodes["n1"].handle_append_entries(append(term=2, leader="n2"))
+    nodes.time_out("n1")
+    assert nodes.leaders() == ["n1"]
+    nodes.network.heal()
+    nodes.monitors["n3"].expire()
+    for call in old_calls:  # Leader again, but these belong to term 1.
+        call()
+    assert nodes.monitors["n3"].election_timeout_expired(nodes.time)
+
+
 def test_restarted_leader_comes_back_as_a_follower() -> None:
     nodes = FakeCluster()
     nodes.time_out("n1")
