@@ -1,16 +1,19 @@
 """File-backed contract tests for the local replication facade."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
+from threading import Event
 
 import pytest
 
 from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
-from src.contracts import AuctionTransaction, LogProgress, MergeResult, StorageError
+from src.contracts import AuctionTransaction, LogProgress, MergeResult, RecordedRequest, StateMachine, StorageError
 from src.replication import SQLiteReplication
 from src.storage import SQLiteStorage
+from tests.integration.storage_scenarios import AUCTION_ID, ScriptedMachine, accept_bid, bid, outcome
 
 _MAX_COUNTER = 2**63 - 1
 
@@ -425,3 +428,244 @@ def test_merge_rechecks_predecessor_using_writer_view(
     monkeypatch.setattr(storage, "log_write_transaction", transaction_with_changed_predecessor)
     assert replication.merge_entries(1, 1, (noop(2, 2),)) == MergeResult(False, None)
     assert replication.entries_from(1, limit=3) == (noop(1, 2),)
+
+
+def _seed_application_log(replication: SQLiteReplication, *, committed: int, tail: int) -> None:
+    replication.merge_entries(0, 0, tuple(noop(index, 2) for index in range(1, tail + 1)))
+    replication.advance_commit(committed)
+
+
+def test_apply_committed_respects_target_and_is_idempotent(storage: SQLiteStorage) -> None:
+    seen: list[cluster.LogEntry] = []
+
+    def record(entry: cluster.LogEntry, _: AuctionTransaction) -> None:
+        seen.append(entry)
+
+    replication = SQLiteReplication(storage, ScriptedMachine(record))
+    assert replication.apply_committed(0) is None
+    _seed_application_log(replication, committed=5, tail=6)
+    for target, applied in ((0, 0), (1, 1), (3, 3), (3, 3), (2, 3), (0, 3), (5, 5)):
+        assert replication.apply_committed(target) is None
+        assert replication.progress() == LogProgress(6, 2, 5, applied)
+        assert seen == [noop(index, 2) for index in range(1, applied + 1)]
+    assert storage.result_at(1) is None  # NoOp advances progress without an outcome.
+
+
+@pytest.mark.parametrize("target", [-1, True, False, 1.0, "1", None, _MAX_COUNTER + 1])
+def test_apply_committed_rejects_malformed_target(replication: SQLiteReplication, target: object) -> None:
+    _seed_application_log(replication, committed=2, tail=3)
+    with pytest.raises(ValueError, match="Application target must be an integer"):
+        replication.apply_committed(target)
+    assert replication.progress() == LogProgress(3, 2, 2, 0)
+
+
+@pytest.mark.parametrize("target", [4, 5, _MAX_COUNTER])
+def test_excessive_application_target_cannot_partially_apply(
+    replication: SQLiteReplication, target: int
+) -> None:
+    _seed_application_log(replication, committed=3, tail=4)
+    replication.apply_committed(1)
+    with pytest.raises(ValueError, match="cannot exceed the commit index"):
+        replication.apply_committed(target)
+    assert replication.progress() == LogProgress(4, 2, 3, 1)
+
+
+@pytest.mark.parametrize("failure_index", [1, 2])
+def test_application_failure_preserves_durable_prefix_and_retry_resumes(
+    storage: SQLiteStorage, path: Path, failure_index: int
+) -> None:
+    commands = (bid(1, "first", 60_000), bid(2, "second", 65_000), bid(3, "low", 55_000))
+    seen = []
+
+    def script(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
+        seen.append(entry)
+        if entry.bid.request_id == "low":
+            rejected = outcome(entry, auction.RESULT_CODE_BID_TOO_LOW)
+            tx.put_request("low", RecordedRequest(entry.bid, rejected))
+            return rejected
+        return accept_bid(entry, tx)
+
+    def fail_after_staging(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
+        result = script(entry, tx)
+        if entry.log_index == failure_index:
+            raise RuntimeError("application failed after staging")
+        return result
+
+    replication = SQLiteReplication(storage, ScriptedMachine(fail_after_staging))
+    replication.merge_entries(0, 0, commands)
+    replication.advance_commit(3)
+    with pytest.raises(RuntimeError, match="failed after staging"):
+        replication.apply_committed(3)
+    assert seen == list(commands[:failure_index])
+
+    # A no-op on the original facade proves the failed call released its lock.
+    assert not replication._application_lock.locked()
+    replication.apply_committed(0)
+    reopened = SQLiteStorage.open(path)
+    resumed = SQLiteReplication(reopened, ScriptedMachine(script))
+    assert resumed.progress() == LogProgress(3, 2, 3, failure_index - 1)
+    snapshot = reopened.auction_snapshot(AUCTION_ID)
+    assert snapshot.applied_index == failure_index - 1
+    if failure_index == 1:
+        assert snapshot.auction is None
+    else:
+        assert snapshot.auction.highest_bid_lkr == 60_000
+        assert reopened.recorded_request("first").result == reopened.result_at(1)
+    failed = commands[failure_index - 1]
+    assert reopened.recorded_request(failed.bid.request_id) is None
+    assert reopened.result_at(failure_index) is None
+    assert reopened.recorded_request("low") is None
+    assert seen == list(commands[:failure_index])  # Construction does not replay.
+
+    resumed.apply_committed(3)
+    assert seen == [*commands[:failure_index], *commands[failure_index - 1:]]
+    assert resumed.progress() == LogProgress(3, 2, 3, 3)
+    assert reopened.auction_snapshot(AUCTION_ID).auction.highest_bid_lkr == 65_000
+    assert reopened.recorded_request("second").result == reopened.result_at(2)
+    assert reopened.recorded_request("low").result == reopened.result_at(3)
+    assert reopened.result_at(3).code == auction.RESULT_CODE_BID_TOO_LOW
+
+
+def test_application_commit_failure_is_propagated_and_can_be_retried(
+    replication: SQLiteReplication, path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_application_log(replication, committed=2, tail=3)
+    connect = sqlite3.connect
+    denied_commits = []
+
+    def connect_with_failed_commit(*args, **kwargs) -> sqlite3.Connection:
+        connection = connect(*args, **kwargs)
+        applying = False
+
+        def authorize(action: int, argument: str | None, column: str | None, *_: object) -> int:
+            nonlocal applying
+            if action == sqlite3.SQLITE_UPDATE and argument == "replication_progress" and column == "last_applied":
+                applying = True
+            if applying and action == sqlite3.SQLITE_TRANSACTION and argument == "COMMIT":
+                denied_commits.append(argument)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        return connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect_with_failed_commit)
+        with pytest.raises(StorageError, match="not authorized") as caught:
+            replication.apply_committed(2)
+    assert isinstance(caught.value.__cause__, sqlite3.Error)
+    assert denied_commits == ["COMMIT"]
+    assert SQLiteStorage.open(path).progress() == LogProgress(3, 2, 2, 0)
+    replication.apply_committed(2)
+    assert replication.progress() == LogProgress(3, 2, 2, 2)
+
+
+def test_application_missing_committed_entry_propagates_storage_error(
+    replication: SQLiteReplication, path: Path
+) -> None:
+    _seed_application_log(replication, committed=2, tail=3)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DELETE FROM raft_log WHERE log_index = 1")
+    with pytest.raises(StorageError, match="Missing next committed log entry at index 1"):
+        replication.apply_committed(2)
+    assert replication.progress() == LogProgress(3, 2, 2, 0)
+
+
+@pytest.mark.parametrize("advance", [False, True])
+def test_application_uses_durable_progress_if_storage_returns_none(
+    replication: SQLiteReplication, storage: SQLiteStorage, monkeypatch: pytest.MonkeyPatch, advance: bool
+) -> None:
+    _seed_application_log(replication, committed=2, tail=3)
+    apply_next = storage.apply_next_committed
+    calls = []
+
+    def report_no_work(state_machine: StateMachine) -> None:
+        calls.append(state_machine)
+        assert len(calls) == 1, "application retried without progress"
+        if advance:
+            assert apply_next(state_machine) == 1
+        return None
+
+    monkeypatch.setattr(storage, "apply_next_committed", report_no_work)
+    if advance:
+        assert replication.apply_committed(1) is None
+    else:
+        with pytest.raises(StorageError, match="did not advance"):
+            replication.apply_committed(1)
+    assert len(calls) == 1
+    assert replication.progress() == LogProgress(3, 2, 2, int(advance))
+
+
+@pytest.mark.parametrize(("first_target", "second_target"), [(2, 2), (2, 4), (4, 2)])
+def test_concurrent_application_calls_stay_within_their_targets(
+    storage: SQLiteStorage, monkeypatch: pytest.MonkeyPatch, first_target: int, second_target: int
+) -> None:
+    started_application = Event()
+    second_attempted_lock = Event()
+    release_first_entry = Event()
+    seen = []
+
+    def record(entry: cluster.LogEntry, _: AuctionTransaction) -> None:
+        seen.append(entry.log_index)
+        if entry.log_index == 1:
+            started_application.set()
+            assert release_first_entry.wait(timeout=10)
+
+    replication = SQLiteReplication(storage, ScriptedMachine(record))
+    _seed_application_log(replication, committed=6, tail=7)
+    real_lock = replication._application_lock
+
+    # Observe the second attempt without changing what the real lock protects.
+    class TracedLock:
+        def __enter__(self):
+            if real_lock.locked():
+                second_attempted_lock.set()
+            assert real_lock.acquire(timeout=10)
+
+        def __exit__(self, *exc):
+            real_lock.release()
+
+    monkeypatch.setattr(replication, "_application_lock", TracedLock())
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(replication.apply_committed, first_target)
+        try:
+            assert started_application.wait(timeout=10)
+            second = executor.submit(replication.apply_committed, second_target)
+            assert second_attempted_lock.wait(timeout=10)
+            assert replication.progress() == LogProgress(7, 2, 6, 0)
+        finally:
+            release_first_entry.set()
+        assert first.result(timeout=10) is None
+        assert second.result(timeout=10) is None
+
+    target = max(first_target, second_target)
+    assert seen == list(range(1, target + 1))
+    assert replication.progress() == LogProgress(7, 2, 6, target)
+
+
+def test_commitment_can_advance_between_entries_without_extending_application_target(
+    replication: SQLiteReplication, storage: SQLiteStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_application_log(replication, committed=2, tail=5)
+    first_durable = Event()
+    resume = Event()
+    apply_next = storage.apply_next_committed
+
+    def pause_after_first_commit(state_machine: StateMachine) -> int | None:
+        index = apply_next(state_machine)
+        if index == 1:
+            first_durable.set()
+            assert resume.wait(timeout=10)
+        return index
+
+    monkeypatch.setattr(storage, "apply_next_committed", pause_after_first_commit)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        worker = executor.submit(replication.apply_committed, 2)
+        try:
+            assert first_durable.wait(timeout=10)
+            replication.advance_commit(4)
+            assert replication.progress() == LogProgress(5, 2, 4, 1)
+        finally:
+            resume.set()
+        assert worker.result(timeout=10) is None
+    assert replication.progress() == LogProgress(5, 2, 4, 2)

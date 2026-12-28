@@ -1,6 +1,7 @@
 """Owner: Saad. Local replication over a node's validated SQLite storage."""
 
 from collections.abc import Sequence
+from threading import Lock
 
 from proto import cluster_pb2 as cluster
 from src.contracts import LogProgress, MergeResult, StateMachine, StorageError
@@ -9,14 +10,18 @@ from src.storage import SQLiteStorage, _RaftLog
 _MAX_LOG_COUNTER = 2**63 - 1  # Durable SQLite counters are signed 64-bit.
 
 
+def _validate_counter(value: int, name: str) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 <= value <= _MAX_LOG_COUNTER
+    ):
+        raise ValueError(f"{name} must be an integer between 0 and {_MAX_LOG_COUNTER}")
+
+
 def _validate_prefix(index: int, term: int) -> None:
-    for name, value in (("index", index), ("term", term)):
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or not 0 <= value <= _MAX_LOG_COUNTER
-        ):
-            raise ValueError(f"Prefix {name} must be an integer between 0 and {_MAX_LOG_COUNTER}")
+    _validate_counter(index, "Prefix index")
+    _validate_counter(term, "Prefix term")
     if (index == 0) != (term == 0):
         raise ValueError("Prefix index and term must both be zero for the empty sentinel")
 
@@ -68,12 +73,16 @@ def _merge_scoped(
 
 
 class SQLiteReplication:
-    """Partial Replication facade: local log operations and commitment only."""
+    """Local log, commitment and application facade.
+
+    Route application for a node database through one facade. The application
+    lock does not coordinate other instances or direct storage callers.
+    """
 
     def __init__(self, storage: SQLiteStorage, state_machine: StateMachine) -> None:
         self._storage = storage
-        # Ordered application will use this dependency in a later phase.
         self._state_machine = state_machine
+        self._application_lock = Lock()
 
     def progress(self) -> LogProgress:
         return self._storage.progress()
@@ -117,3 +126,19 @@ class SQLiteReplication:
     def advance_commit(self, through_index: int) -> None:
         """Persist a commitment already authorized by consensus."""
         self._storage.advance_commit(through_index)
+
+    def apply_committed(self, through_index: int) -> None:
+        """Apply through a fixed, already committed target, one transaction per entry."""
+        _validate_counter(through_index, "Application target")
+        # Storage selects the next entry but has no target bound. Serialize the
+        # check and application loop; unrelated log operations can still proceed.
+        with self._application_lock:
+            progress = self._storage.progress()
+            if through_index > progress.commit_index:
+                raise ValueError("Application target cannot exceed the commit index")
+            while progress.last_applied < through_index:
+                self._storage.apply_next_committed(self._state_machine)
+                updated = self._storage.progress()
+                if updated.last_applied <= progress.last_applied:
+                    raise StorageError(f"Application did not advance past log index {progress.last_applied}")
+                progress = updated
