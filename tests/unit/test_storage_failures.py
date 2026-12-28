@@ -1,5 +1,7 @@
 """A node that cannot save its term or vote must take no part in consensus."""
 
+import threading
+
 import pytest
 
 from proto import auction_pb2 as auction
@@ -121,3 +123,112 @@ def test_vote_that_reached_the_disk_despite_an_error_is_respected() -> None:
     store.save_hard_state = save
     assert not node.handle_request_vote(vote_request(term=1, candidate="n3")).vote_granted
     assert node.handle_request_vote(vote_request(term=1, candidate="n2")).vote_granted
+
+
+class DelayedReplies:
+    """n1 has sent a message to n2 and n3; a test decides when each reply arrives."""
+
+    def __init__(self, kind: str) -> None:
+        self.nodes = FakeCluster()
+        self.node, self.store = self.nodes.nodes["n1"], self.nodes.stores["n1"]
+        self.kind = kind
+        self.replies: dict[str, int] = {}
+        if kind == "heartbeat":
+            self.nodes.time_out("n1")
+        self.nodes.hold_calls = True
+        if kind == "vote":
+            self.nodes.time_out("n1")
+        else:
+            self.nodes.heartbeat("n1")
+        # Run the calls in threads that wait inside the transport, as real calls do.
+        self.arrived = {peer_id: threading.Event() for peer_id in ("n2", "n3")}
+        sent = {peer_id: threading.Event() for peer_id in ("n2", "n3")}
+
+        def call(peer_id, request, *, deadline):
+            sent[peer_id].set()
+            assert self.arrived[peer_id].wait(timeout=5)
+            if kind == "vote":
+                return cluster.RequestVoteResponse(term=self.replies[peer_id])
+            return cluster.AppendEntriesResponse(term=self.replies[peer_id], success=False)
+
+        transport = self.nodes.transports["n1"]
+        transport.request_vote = transport.append_entries = call
+        self.threads = dict(zip(
+            ("n2", "n3"),
+            [threading.Thread(target=held, daemon=True) for held in self.nodes.held_calls],
+        ))
+        for peer_id, thread in self.threads.items():
+            thread.start()
+            assert sent[peer_id].wait(timeout=5)
+
+    def arrive(self, peer_id: str, term: int) -> None:
+        self.replies[peer_id] = term
+        self.arrived[peer_id].set()
+        self.threads[peer_id].join(timeout=5)
+        assert not self.threads[peer_id].is_alive()
+
+
+def check_late_reply_cannot_erase_higher_term(kind: str) -> None:
+    late = DelayedReplies(kind)
+    late.store.fail_saves = True
+    late.arrive("n2", term=10)
+    late.store.fail_saves = False
+    late.arrive("n3", term=4)
+    assert late.store.load_hard_state() == HardState(10, None)
+    response = late.node.handle_request_vote(vote_request(term=5, candidate="n3"))
+    assert response == cluster.RequestVoteResponse(term=10, vote_granted=False)
+
+
+def test_delayed_vote_reply_cannot_erase_unsaved_higher_term() -> None:
+    check_late_reply_cannot_erase_higher_term("vote")
+
+
+def test_delayed_heartbeat_reply_cannot_erase_unsaved_higher_term() -> None:
+    check_late_reply_cannot_erase_higher_term("heartbeat")
+
+
+@pytest.mark.parametrize("kind", ["vote", "heartbeat"])
+def test_even_higher_reply_during_storage_failure_is_preserved(kind) -> None:
+    late = DelayedReplies(kind)
+    late.store.fail_saves = True
+    late.arrive("n2", term=10)
+    late.arrive("n3", term=12)  # The disk still fails, so neither term is saved yet.
+    late.store.fail_saves = False
+    late.node.on_timer(late.nodes.time)
+    assert late.store.load_hard_state() == HardState(12, None)
+
+
+@pytest.mark.parametrize("message", [vote_request(term=12), heartbeat(term=12)])
+def test_even_higher_request_during_storage_failure_is_preserved(message) -> None:
+    nodes = FakeCluster()
+    node, store = nodes.nodes["n1"], nodes.stores["n1"]
+    store.fail_saves = True
+    with pytest.raises(StorageError):
+        node.handle_request_vote(vote_request(term=10))
+    with pytest.raises(StorageError):
+        if isinstance(message, cluster.RequestVoteRequest):
+            node.handle_request_vote(message)
+        else:
+            node.handle_append_entries(message)
+    store.fail_saves = False
+    node.on_timer(nodes.time)
+    assert store.load_hard_state() == HardState(12, None)
+
+
+@pytest.mark.parametrize("kind", ["vote", "heartbeat"])
+def test_recovery_preserves_vote_already_written_to_disk(kind) -> None:
+    late = DelayedReplies(kind)
+    save = late.store.save_hard_state
+
+    def save_then_fail(state: HardState) -> None:
+        save(state)
+        if state.voted_for is not None:
+            raise StorageError("saved, but the confirmation was lost")
+
+    late.store.save_hard_state = save_then_fail
+    with pytest.raises(StorageError):
+        late.node.handle_request_vote(vote_request(term=10, candidate="n2"))
+    late.store.save_hard_state = save
+    late.arrive("n3", term=4)
+    assert late.store.load_hard_state() == HardState(10, "n2")
+    assert not late.node.handle_request_vote(vote_request(term=10, candidate="n3")).vote_granted

@@ -141,7 +141,7 @@ class RaftConsensus:
         self._validate_vote_request(request)
 
         with self._lock:
-            self._require_saved_state()
+            self._require_saved_state(request.term)
             self._monitor.record_peer_contact(request.candidate_id, self._now())
 
             # 2. Older term: the candidate is behind.
@@ -173,7 +173,7 @@ class RaftConsensus:
         self._validate_append_request(request)
 
         with self._lock:
-            self._require_saved_state()
+            self._require_saved_state(request.term)
             # A term has only one leader, so a second one is bad input too.
             if request.term == self._term and self._leader_id not in (None, request.leader_id):
                 raise ValueError(f"term {request.term} already has leader {self._leader_id}")
@@ -274,6 +274,7 @@ class RaftConsensus:
     ) -> None:
         with self._lock:
             self._monitor.record_peer_contact(peer_id, self._now())
+            self._require_saved_state(response.term)
             if response.term > self._term:
                 self._adopt_term(response.term)
                 return
@@ -299,6 +300,7 @@ class RaftConsensus:
             )
             with self._lock:
                 self._monitor.record_peer_contact(peer_id, self._now())
+                self._require_saved_state(response.term)
                 if response.term > self._term:
                     self._adopt_term(response.term)
         except TransportError as error:
@@ -399,10 +401,15 @@ class RaftConsensus:
         self._voted_for = voted_for
         self._unsaved_term = None
 
-    def _require_saved_state(self) -> None:
-        """After a failed save, try again. Raises StorageError while the disk still fails."""
+    def _require_saved_state(self, seen_term: int = 0) -> None:
+        """After a failed save, try again. Raises StorageError while the disk still fails.
+
+        Call this before acting on any message, with the term it carries. Otherwise
+        an old message could be saved in place of the higher term still waiting.
+        """
         if self._unsaved_term is None:
             return
+        self._unsaved_term = max(self._unsaved_term, seen_term)
         # The failed save may still have reached the disk, so trust the disk, not memory.
         saved = self._store.load_hard_state()
         term = max(saved.term, self._unsaved_term)

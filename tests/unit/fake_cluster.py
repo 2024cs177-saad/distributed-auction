@@ -3,6 +3,7 @@
 from collections.abc import Callable
 
 from proto import auction_pb2 as auction
+from src.contracts import PeerTransport
 from src.election import RaftConsensus
 from tests.unit.fakes import (
     FakeFailureMonitor,
@@ -30,6 +31,7 @@ class FakeCluster:
         self.stores = {node_id: FakeHardStateStore() for node_id in self.node_ids}
         self.logs = {node_id: FakeReplication() for node_id in self.node_ids}
         self.monitors: dict[str, FakeFailureMonitor] = {}
+        self.transports: dict[str, PeerTransport] = {}
         self.nodes: dict[str, RaftConsensus] = {}
         for node_id in self.node_ids:
             self.restart(node_id)
@@ -37,6 +39,7 @@ class FakeCluster:
     def restart(self, node_id: str) -> None:
         """Lose everything in memory; keep only the saved state and the log."""
         self.monitors[node_id] = FakeFailureMonitor()
+        self.transports[node_id] = self.make_transport(node_id)
         self.nodes[node_id] = RaftConsensus(
             node_id,
             [peer_id for peer_id in self.node_ids if peer_id != node_id],
@@ -44,11 +47,14 @@ class FakeCluster:
             replication=self.logs[node_id],
             clock=FakeLogicalClock(),
             monitor=self.monitors[node_id],
-            transport=FakePeerTransport(node_id, self.network),
+            transport=self.transports[node_id],
             now=lambda: self.time,
             run_in_background=self._run,
         )
         self.network.add_node(node_id, self.nodes[node_id])
+
+    def make_transport(self, node_id: str) -> PeerTransport:
+        return FakePeerTransport(node_id, self.network)
 
     def _run(self, call: Callable[[], None]) -> None:
         if self.hold_calls:
