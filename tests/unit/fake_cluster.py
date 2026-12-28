@@ -3,7 +3,7 @@
 from collections.abc import Callable
 
 from proto import auction_pb2 as auction
-from src.contracts import PeerTransport
+from src.contracts import LogicalClock, PeerTransport
 from src.election import RaftConsensus
 from tests.unit.fakes import (
     FakeFailureMonitor,
@@ -21,6 +21,8 @@ class FakeCluster:
     Peer calls run immediately, so results are the same on every run. While
     `hold_calls` is True they wait in `held_calls` until release_calls().
     """
+
+    rpc_deadline = 0.2
 
     def __init__(self, size: int = 3) -> None:
         self.time = 0.0
@@ -45,13 +47,17 @@ class FakeCluster:
             [peer_id for peer_id in self.node_ids if peer_id != node_id],
             hard_state_store=self.stores[node_id],
             replication=self.logs[node_id],
-            clock=FakeLogicalClock(),
+            clock=self.make_clock(node_id),
             monitor=self.monitors[node_id],
             transport=self.transports[node_id],
+            rpc_deadline=self.rpc_deadline,
             now=lambda: self.time,
             run_in_background=self._run,
         )
         self.network.add_node(node_id, self.nodes[node_id])
+
+    def make_clock(self, node_id: str) -> LogicalClock:
+        return FakeLogicalClock()
 
     def make_transport(self, node_id: str) -> PeerTransport:
         return FakePeerTransport(node_id, self.network)
@@ -84,6 +90,9 @@ class FakeCluster:
 
     def term(self, node_id: str) -> int:
         return self.nodes[node_id].status().current_term
+
+    def close(self) -> None:
+        """Nothing to close here; clusters with real connections override this."""
 
     def leaders(self) -> list[str]:
         return [n for n in self.node_ids if self.role(n) == auction.NODE_ROLE_LEADER]
