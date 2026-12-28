@@ -7,7 +7,7 @@ import pytest
 
 from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
-from src.contracts import HardState, StorageError
+from src.contracts import HardState, StorageError, TransportError
 from src.election import RaftConsensus
 from tests.unit.fake_cluster import FakeCluster
 from tests.unit.fakes import (
@@ -170,6 +170,9 @@ def test_slow_peers_do_not_block_the_timer() -> None:
         def request_vote(self, peer_id, request, *, deadline):
             release.wait(timeout=5)
             return cluster.RequestVoteResponse(term=request.term, vote_granted=True)
+
+        def append_entries(self, peer_id, request, *, deadline):
+            raise TransportError("only votes are answered")
 
     monitor = FakeFailureMonitor()
     node = RaftConsensus(

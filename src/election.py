@@ -1,11 +1,14 @@
 """Owner: Zayyan.
 
-Raft-style consensus for one node. Voting, elections and local status work so
-far; heartbeats, log replication and client proposals are still to come.
+Raft-style consensus for one node. Voting, elections, heartbeats and the
+follower side of log replication work so far; the leader does not send log
+entries or accept client proposals yet.
 """
 
 from collections.abc import Callable, Sequence
+from functools import partial
 import logging
+import math
 import threading
 import time
 
@@ -51,14 +54,15 @@ class RaftConsensus:
         clock: LogicalClock,
         monitor: FailureMonitor,
         transport: PeerTransport,
+        heartbeat_interval: float = 0.1,
         rpc_deadline: float = 0.2,
         now: Callable[[], float] = time.monotonic,
         run_in_background: Callable[[Task], None] = _start_thread,
     ) -> None:
         if not node_id or node_id in peer_ids or len(set(peer_ids)) != len(peer_ids):
             raise ValueError("node and peer IDs must be nonempty and unique")
-        if rpc_deadline <= 0:
-            raise ValueError("rpc_deadline must be positive")
+        if heartbeat_interval <= 0 or rpc_deadline <= 0:
+            raise ValueError("heartbeat_interval and rpc_deadline must be positive")
         self._node_id = node_id
         self._peer_ids = tuple(peer_ids)
         # Counts every configured node, including ones that are down.
@@ -68,6 +72,7 @@ class RaftConsensus:
         self._clock = clock
         self._monitor = monitor
         self._transport = transport
+        self._heartbeat_interval = heartbeat_interval
         self._rpc_deadline = rpc_deadline
         self._now = now
         self._run_in_background = run_in_background
@@ -83,6 +88,7 @@ class RaftConsensus:
         # Leader only: the next entry to send, and the last entry known to be copied.
         self._next_index: dict[str, int] = {}
         self._match_index: dict[str, int] = {}
+        self._next_heartbeat = -math.inf
         self._monitor.reset_election_deadline(self._now())
 
     def leader_id(self) -> str | None:
@@ -108,15 +114,21 @@ class RaftConsensus:
             )
 
     def on_timer(self, now: float) -> None:
-        """Call this often. Raises StorageError if a new term cannot be saved."""
+        """Call this often. Raises StorageError if local state cannot be saved or read."""
         with self._lock:
             if self._role == auction.NODE_ROLE_LEADER:
+                if now < self._next_heartbeat:
+                    return
+                self._next_heartbeat = now + self._heartbeat_interval
+                send = self._send_heartbeat
+                requests = {peer_id: self._heartbeat_for(peer_id) for peer_id in self._peer_ids}
+            elif self._monitor.election_timeout_expired(now):
+                send = self._ask_for_vote
+                requests = dict.fromkeys(self._peer_ids, self._start_election(now))
+            else:
                 return
-            if not self._monitor.election_timeout_expired(now):
-                return
-            request = self._start_election(now)
-        for peer_id in self._peer_ids:
-            self._run_in_background(lambda peer_id=peer_id: self._ask_for_vote(peer_id, request))
+        for peer_id, request in requests.items():
+            self._run_in_background(partial(send, peer_id, request))
 
     def handle_request_vote(
         self, request: cluster.RequestVoteRequest
@@ -148,6 +160,80 @@ class RaftConsensus:
             self._save_hard_state(self._term, request.candidate_id)
             self._monitor.reset_election_deadline(self._now())
             return self._vote_response(granted=True)
+
+    def handle_append_entries(
+        self, request: cluster.AppendEntriesRequest
+    ) -> cluster.AppendEntriesResponse:
+        """Raise ValueError for a malformed request, StorageError if saving fails."""
+        # 1. Bad input: reject it and change nothing.
+        self._validate_append_request(request)
+
+        with self._lock:
+            # A term has only one leader, so a second one is bad input too.
+            if request.term == self._term and self._leader_id not in (None, request.leader_id):
+                raise ValueError(f"term {request.term} already has leader {self._leader_id}")
+            now = self._now()
+            self._monitor.record_peer_contact(request.leader_id, now)
+
+            # 2. Older term: tell the old leader that it has been replaced.
+            if request.term < self._term:
+                return cluster.AppendEntriesResponse(term=self._term, success=False)
+
+            # 3. Accept the leader. This counts even if the logs differ below.
+            if request.term > self._term:
+                self._adopt_term(request.term)
+            self._role = auction.NODE_ROLE_FOLLOWER
+            self._leader_id = request.leader_id
+            self._monitor.record_leader_contact(request.leader_id, now)
+            self._monitor.reset_election_deadline(now)
+
+            # 4. Entries may only be added after a matching earlier entry.
+            merged = self._replication.merge_entries(
+                request.prev_log_index, request.prev_log_term, request.entries
+            )
+            if not merged.matched:
+                return cluster.AppendEntriesResponse(term=self._term, success=False)
+
+            # 5. Entries past the matched index are not confirmed by this leader.
+            commit_index = min(request.leader_commit, merged.match_index)
+            if commit_index > self._replication.progress().last_applied:
+                self._replication.advance_commit(commit_index)
+                self._replication.apply_committed(commit_index)
+
+            # 6. Success: the leader learns how much of its log is stored here.
+            return cluster.AppendEntriesResponse(
+                term=self._term, success=True, match_index=merged.match_index
+            )
+
+    def _validate_append_request(self, request: cluster.AppendEntriesRequest) -> None:
+        if request.leader_id not in self._peer_ids:
+            raise ValueError(f"leader is not a configured peer: {request.leader_id!r}")
+        if not 1 <= request.term <= _MAX_COUNTER:
+            raise ValueError("term is out of range")
+        if request.leader_commit > _MAX_COUNTER:
+            raise ValueError("leader_commit is out of range")
+        if request.prev_log_index + len(request.entries) > _MAX_COUNTER:
+            raise ValueError("log index is out of range")
+        if (request.prev_log_index == 0) != (request.prev_log_term == 0):
+            raise ValueError("previous index and term must both be zero or both be set")
+
+        index, term = request.prev_log_index, request.prev_log_term
+        for entry in request.entries:
+            index += 1
+            if entry.log_index != index:
+                raise ValueError(f"expected log index {index}, got {entry.log_index}")
+            if entry.term < max(term, 1):
+                raise ValueError(f"term of entry {index} is zero or goes back")
+            if entry.logical_clock > _MAX_COUNTER:
+                raise ValueError(f"logical clock of entry {index} is out of range")
+            command = entry.WhichOneof("command")
+            if command is None or (
+                command != "no_op" and not getattr(entry, command).ListFields()
+            ):
+                raise ValueError(f"entry {index} has no command")
+            term = entry.term
+        if term > request.term:
+            raise ValueError("log entries cannot be newer than the leader's term")
 
     def _validate_vote_request(self, request: cluster.RequestVoteRequest) -> None:
         if request.candidate_id not in self._peer_ids:
@@ -190,8 +276,26 @@ class RaftConsensus:
             if not response.vote_granted or response.term != request.term:
                 return
             self._votes.add(peer_id)
-            if len(self._votes) >= self._majority:
-                self._become_leader()
+            if len(self._votes) < self._majority:
+                return
+            self._become_leader()
+        # Announce the new leader now, before another node's timer runs out.
+        self.on_timer(self._now())
+
+    def _send_heartbeat(self, peer_id: str, request: cluster.AppendEntriesRequest) -> None:
+        """Runs in the background, so problems are logged instead of raised."""
+        try:
+            response = self._transport.append_entries(
+                peer_id, request, deadline=self._now() + self._rpc_deadline
+            )
+            with self._lock:
+                self._monitor.record_peer_contact(peer_id, self._now())
+                if response.term > self._term:
+                    self._adopt_term(response.term)
+        except TransportError as error:
+            logger.debug("no heartbeat reply from %s: %s", peer_id, error)
+        except StorageError:
+            logger.exception("could not save state after a heartbeat reply from %s", peer_id)
 
     # The helpers below must be called with the lock held.
 
@@ -230,6 +334,7 @@ class RaftConsensus:
         self._leader_id = self._node_id
         self._next_index = {peer_id: last_index + 1 for peer_id in self._peer_ids}
         self._match_index = {peer_id: 0 for peer_id in self._peer_ids}
+        self._next_heartbeat = -math.inf  # The first heartbeat is due immediately.
         logger.info("%s became leader for term %d", self._node_id, self._term)
 
     def _candidate_log_is_current(self, request: cluster.RequestVoteRequest) -> bool:
@@ -238,6 +343,19 @@ class RaftConsensus:
         return (request.last_log_term, request.last_log_index) >= (
             own.last_log_term,
             own.last_log_index,
+        )
+
+    def _heartbeat_for(self, peer_id: str) -> cluster.AppendEntriesRequest:
+        prev_index = self._next_index[peer_id] - 1
+        prev_term = self._replication.term_at(prev_index)
+        if prev_term is None:
+            raise StorageError(f"log entry {prev_index} is missing")
+        return cluster.AppendEntriesRequest(
+            term=self._term,
+            leader_id=self._node_id,
+            prev_log_index=prev_index,
+            prev_log_term=prev_term,
+            leader_commit=self._replication.progress().commit_index,
         )
 
     def _adopt_term(self, term: int) -> None:

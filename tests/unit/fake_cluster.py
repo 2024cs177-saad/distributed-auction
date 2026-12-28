@@ -68,6 +68,11 @@ class FakeCluster:
         self.monitors[node_id].expire()
         self.nodes[node_id].on_timer(self.time)
 
+    def heartbeat(self, node_id: str) -> None:
+        """Move time on by one heartbeat interval, then run this node's timer."""
+        self.time += 0.1
+        self.nodes[node_id].on_timer(self.time)
+
     def role(self, node_id: str) -> auction.NodeRole.ValueType:
         return self.nodes[node_id].status().role
 
