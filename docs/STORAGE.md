@@ -80,8 +80,10 @@ The edges are the only direct foreign keys. The requirement that an original req
 
 ## 4. SQLite lifecycle
 
+Use `SQLiteStorage.create()` for a new node database and `SQLiteStorage.open()` to restart with an existing database. Direct construction only validates path and timeout configuration; database operations raise `StorageError` until a factory has successfully provisioned or validated an instance.
+
 - **Provisioning:** `SQLiteStorage.create()` creates parent directories as needed and reserves a new file exclusively. It enables WAL, then initializes the six tables, singleton rows and `user_version = 1` in one write transaction. It never overwrites a file. A failed initialization can leave an uninitialized file; normal reopening does not repair it.
-- **Restart:** `SQLiteStorage.open()` uses `mode=rw` so a missing path fails instead of creating a new term-zero voter. It verifies WAL, schema version, required STRICT tables, `integrity_check`, `foreign_key_check`, and hard state and progress. It does not replay entries. It does not decode the entire log or audit every request on open; those relationships are validated when accessed.
+- **Restart:** `SQLiteStorage.open()` uses `mode=rw` so a missing path fails instead of creating a new term-zero voter. It verifies WAL, schema version, required STRICT tables, `integrity_check`, `foreign_key_check`, hard state, progress, and log continuity. It does not replay entries. It does not decode the entire log or audit every request on open; those relationships are validated when accessed.
 - **Connections:** The instance stores configuration, not a live connection. Each operation uses a short-lived, thread-owned connection and closes it on exit. Each connection sets `synchronous=FULL` and enables and checks `foreign_keys=ON`. The lock timeout is configurable in seconds (default 5; zero means fail immediately on contention), not a network deadline. Transactions start explicitly.
 - **Compatibility:** SQLite 3.37.0 or later is required for STRICT. SQLite INTEGER is signed 64-bit; persisted nonnegative counters cannot exceed `2**63 - 1` even where the wire type is `uint64`. Use distinct database paths or volumes, as in the [three-node](../configs/cluster-3.example.json) and [five-node](../configs/cluster-5.example.json) examples. Keep a node's database and its applicable WAL files under SQLite's normal ownership.
 
@@ -97,7 +99,11 @@ The log stores the index, election term, and original logical timestamp as separ
 
 An empty log has tail `(index=0, term=0)`; `term_at(0)` returns `0` without storing a row. Appends start at 1 or immediately after the current tail, never overwrite, and can insert a batch atomically. Suffix replacement or explicit truncation can remove only indexes **above** the current persisted commit watermark. Empty append batches do not truncate, and replacement requires a nonempty batch.
 
-Future follower reconciliation can use `log_write_transaction()` to inspect the matching prefix, compare entries, replace a conflicting uncommitted suffix, and record an authorized commit on the same connection. Storage enforces index/term constraints and protects the committed prefix; it does not decide which history wins, handle RPCs, or authorize a commit.
+On startup, one SQL aggregation checks that a nonempty log starts at 1 and has as many rows as its last index. Because indexes are positive and unique, this detects a missing first entry or a gap in either the committed prefix or uncommitted suffix. The check runs in the startup read transaction without decoding payloads and does not run on each ordinary operation. A damaged log is rejected, not repaired.
+
+Future follower reconciliation can use `log_write_transaction()` to check the previous index and term with `term_at()`, inspect incoming positions, replace only a conflicting uncommitted suffix, and advance the local commit watermark through the smaller of the leader's advertised commit index and the index matched by that request. An empty heartbeat does not truncate the log. Storage protects the committed prefix and enforces the local tail bound; the caller calculates the request-specific bound and validates the leader and term. A follower must acknowledge successful persistence **only after the transaction context exits successfully**, not when a staged operation returns.
+
+If SQLite aborts the outer transaction (for example, on `SQLITE_FULL` or a trigger using `RAISE(ROLLBACK)`), the scoped handle rejects further writes and context exit raises even if the caller caught the original error. No replacement transaction is started. If only a statement fails and the outer transaction survives, the savepoint restores that operation and earlier staged work can still commit. If SQLite already discarded the savepoint, storage does not attempt to roll back to it or release it.
 
 ## 7. Replication progress
 
@@ -131,7 +137,9 @@ Example: auction A001 is open at LKR 50,000. Bob's bid of LKR 60,000 at index 2 
 | 5 | New request `bid-2`, LKR 55,000 | `bid-2 → 5` | `5 → RESULT_CODE_BID_TOO_LOW, 5` |
 | 6 | NoOp | None | No row |
 
-The final highest bid is still LKR 60,000. The future state machine classifies exact retries versus conflicts and makes the auction decisions. Storage validates the records, preserves the first mapping and its outcome, and rejects transient and diagnostic responses as application results.
+The final highest bid is still LKR 60,000. The state machine classifies exact retries versus conflicts and makes the auction decisions. Storage checks that an exact retry keeps the original result, including its original index and snapshot, and that a changed payload with the same request ID returns `ID_CONFLICT` at the current index. Identity includes the command kind and defined payload fields (including optional presence and bidder name), not unknown protobuf fields or Raft metadata. The first mapping and outcome are never overwritten.
+
+`recorded_request()` reads the original and progress in the same SQLite snapshot. It returns `None` for an unknown request with valid progress, and raises `StorageError` if the original index exceeds `last_applied`. Private application reads can see their own staged request before advancing that watermark.
 
 ## 10. Atomic application
 
@@ -154,7 +162,7 @@ flowchart TD
     I -.->|Commit fails| R
 ```
 
-`apply_next_committed(state_machine)` applies at most one entry. It obtains the writer lock before choosing the next index. For a new mutation, the state machine's `put_request()` already stages the original result **and** mapping under a savepoint; storage validates that the returned result matches rather than inserting a second copy.
+`apply_next_committed(state_machine)` applies at most one entry. It obtains the writer lock before choosing the next index. For a new mutation, the state machine's `put_request()` already stages the original result **and** mapping under a savepoint; storage validates that the returned result matches rather than inserting a second copy. An original successful create, bid, or close must include a snapshot equal to the target auction row read in the same transaction, including optional-field presence. An inconsistency rolls back before `last_applied` advances. Rejections need not include a snapshot, and exact retries keep their historical snapshot even after a newer bid or closure.
 
 | Outcome | Auction state | Request and result writes | Applied index |
 | --- | --- | --- | --- |
@@ -200,7 +208,7 @@ All methods below are on `SQLiteStorage`. Unless stated otherwise, missing or co
 
 | Method and arguments | Responsibility and return | Preconditions and specific failures |
 | --- | --- | --- |
-| `SQLiteStorage(database_path, *, timeout_seconds=5.0)` | Construct a path/timeout configuration; no database operation | File path, not a directory or SQLite URI; valid finite nonnegative lock timeout within the supported range |
+| `SQLiteStorage(database_path, *, timeout_seconds=5.0)` | Construct a path/timeout configuration only | File path and valid finite nonnegative lock timeout; operations require the instance returned by `create()` or `open()` |
 | `create(database_path, *, timeout_seconds=5.0)` | Return newly initialized storage | Existing file or setup failure raises `StorageError` |
 | `open(database_path, *, timeout_seconds=5.0)` | Return validated existing storage | Missing, incompatible or invalid database raises `StorageError` |
 | `load_hard_state()` | Return `HardState` | Missing singleton is an error, not an initial value |
@@ -213,12 +221,12 @@ All methods below are on `SQLiteStorage`. Unless stated otherwise, missing or co
 | `append_entries(entries)` | Append an atomic batch; return `None` | Same constraints across batch; empty batch is allowed |
 | `replace_suffix(start_index, entries)` | Replace an uncommitted suffix atomically; return `None` | Positive start above commit, no gap, nonempty sequential replacement |
 | `truncate_suffix(start_index)` | Explicitly remove an uncommitted suffix; return `None` | Positive start above commit and no later than tail + 1 |
-| `log_write_transaction()` | Context manager yielding transaction-scoped log reads, writes and progress operations | Use the yielded handle inside its context; do not call standalone writes or perform network I/O inside it |
+| `log_write_transaction()` | Context manager yielding transaction-scoped log reads, writes and progress operations | Use the handle only inside an active context; acknowledge only after successful exit. No standalone writes or network I/O inside it |
 | `progress()` | Return coherent `LogProgress` | Progress invariant and singleton must be valid |
 | `advance_commit(through_index)` | Persist caller-authorized watermark; return `None` | Nonnegative index within the stored tail; valid lower/equal targets are no-ops |
 | `apply_next_committed(state_machine)` | Return the applied index, or `None` if no work | Valid next committed entry and compliant callback; callback failures propagate and abort |
 | `auction_snapshot(auction_id)` | Return `AuctionSnapshot(auction_or_none, applied_index)` | Nonblank auction ID; no authority or quorum guarantee |
-| `recorded_request(request_id)` | Return original `RecordedRequest` or `None` | Nonblank request ID; broken linked command or result is an error |
+| `recorded_request(request_id)` | Return applied original `RecordedRequest` or `None` | Nonblank request ID; invalid progress, a broken linked record, or an original index above `last_applied` is an error |
 | `result_at(index)` | Return detached per-index `ClientResult`, or `None` for NoOp, missing or unapplied entry | Positive index; missing result for an existing applied mutation is an error |
 
 The public class is not the full `Replication` protocol. For integration, use the scoped log handle for reconciliation and `StateMachine.apply(entry, transaction)` for application. Do not call private row helpers from consensus, RPC handlers, or client code.
@@ -232,7 +240,9 @@ Verified on Windows with Python **3.12.14** and its built-in SQLite **3.53.1** u
 .\.venv\Scripts\python.exe -m pytest tests/integration/test_storage_recovery.py tests/integration/test_storage_concurrency.py -p no:cacheprovider
 ```
 
-**Phase 2A.9 run:** 328 full-suite tests passed, including contract tests and unit tests; 12 focused integration tests passed (9 recovery, 3 concurrency). The Phase 2A.8 baseline before those integration tests was 316; that phase also recorded three consecutive passing integration runs.
+**Phase 2A.13 verification:** 357 full-suite tests and 12 focused integration tests passed (9 recovery, 3 concurrency).
+
+**Historical results:** Phase 2A.9 reported 328 full-suite and 12 focused integration passes. The Phase 2A.8 baseline before those integration tests was 316; that phase also recorded three consecutive passing integration runs.
 
 - [Recovery tests](../tests/integration/test_storage_recovery.py) observed preservation of mixed log progress, committed-but-unapplied recovery and restart-safe original results. Isolated workers exited after log commitment, after an auction write, after staging request and result, just before SQLite executed application COMMIT, and after successful application before a simulated reply. Hard-state persistence was also tested after an abrupt exit. Reopening retained the last complete durable state without removing WAL files.
 - [Concurrency tests](../tests/integration/test_storage_concurrency.py) used four application workers and verified order from the callback sequence, not the order threads returned. Readers observed coherent snapshots, and interleaved commitment/application maintained the watermark invariant.
@@ -243,6 +253,8 @@ These results establish local behavior under the tested process-crash and concur
 ## 15. Limitations and future integration
 
 - Production reconciliation and application orchestration, the deterministic auction state machine, consensus coordination, and startup recovery must be wired in. Local reads are not authoritative until the read barrier is integrated.
+- When processing follower acknowledgements, the leader must revalidate leadership, current term, and which replication request the response acknowledges before counting it or advancing commitment. The current-term quorum rule belongs to consensus. Do not hold a SQLite write transaction across network I/O.
+- Startup rejects known structural damage but does not replay or audit all historical application results, verify a node's identity, or repair corruption.
 - The schema has no node ID binding. Deployment must keep the right database and volume attached to each node. There is no snapshot compaction or automatic schema migration.
 - Version 1 accepts only its own schema and requires complete highest-bid fields when a bid is present. Older nameless protobuf messages remain decodable, but importing nameless historical auction rows is outside this storage baseline. The broader legacy discussion in [Interfaces](INTERFACES.md#compatibility-with-older-messages) does not imply a storage migration path.
 - The [repository setup](DEVELOPMENT.md#configuration-and-planned-runtime) describes the planned runtime. The SQLite primitives operate locally; their presence does not make the overall auction service operational.
