@@ -1,10 +1,70 @@
 """Owner: Saad. Local replication over a node's validated SQLite storage."""
 
+from collections.abc import Sequence
+
 from proto import cluster_pb2 as cluster
-from src.contracts import LogProgress, StateMachine
-from src.storage import SQLiteStorage
+from src.contracts import LogProgress, MergeResult, StateMachine, StorageError
+from src.storage import SQLiteStorage, _RaftLog
 
 _MAX_LOG_COUNTER = 2**63 - 1  # Durable SQLite counters are signed 64-bit.
+
+
+def _validate_prefix(index: int, term: int) -> None:
+    for name, value in (("index", index), ("term", term)):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= _MAX_LOG_COUNTER
+        ):
+            raise ValueError(f"Prefix {name} must be an integer between 0 and {_MAX_LOG_COUNTER}")
+    if (index == 0) != (term == 0):
+        raise ValueError("Prefix index and term must both be zero for the empty sentinel")
+
+
+def _same_entry_content(stored: cluster.LogEntry, incoming: cluster.LogEntry) -> bool:
+    """Compare content at an already matching index and term."""
+    command = stored.WhichOneof("command")
+    # Storage discards unknown outer fields, but preserves the inner protobuf.
+    return (
+        stored.logical_clock == incoming.logical_clock
+        and command == incoming.WhichOneof("command")
+        and getattr(stored, command) == getattr(incoming, command)
+    )
+
+
+def _merge_scoped(
+    log: _RaftLog, prev_index: int, prev_term: int, entries: Sequence[cluster.LogEntry]
+) -> MergeResult:
+    """Reconcile on the caller's writer transaction without committing it."""
+    progress = log.progress()
+    stored_term = log.term_at(prev_index)
+    if stored_term is None and prev_index <= progress.last_log_index:
+        raise StorageError(f"Gap in persisted log at predecessor index {prev_index}")
+    if stored_term != prev_term:
+        return MergeResult(False, None)
+
+    match_index = prev_index + len(entries)
+    overlap = min(match_index, progress.last_log_index) - prev_index
+    if overlap:
+        stored_entries = log.entries_from(prev_index + 1, limit=overlap)
+        first_conflict = None
+        for offset, stored in enumerate(stored_entries):
+            incoming = entries[offset]
+            if stored.term == incoming.term:
+                if not _same_entry_content(stored, incoming):
+                    raise StorageError(f"Different content at log index {stored.log_index} in the same term")
+            else:
+                if stored.log_index <= progress.commit_index:
+                    raise StorageError(f"Conflict at committed log index {stored.log_index}")
+                if first_conflict is None:
+                    first_conflict = offset
+        if first_conflict is not None:
+            log.replace_suffix(prev_index + 1 + first_conflict, entries[first_conflict:])
+            return MergeResult(True, match_index)
+
+    if overlap < len(entries):
+        log.append_entries(entries[overlap:])
+    return MergeResult(True, match_index)
 
 
 class SQLiteReplication:
@@ -32,15 +92,7 @@ class SQLiteReplication:
 
         Reconciliation must recheck the prefix inside its SQLite writer scope.
         """
-        for name, value in (("index", index), ("term", term)):
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, int)
-                or not 0 <= value <= _MAX_LOG_COUNTER
-            ):
-                raise ValueError(f"Prefix {name} must be an integer between 0 and {_MAX_LOG_COUNTER}")
-        if (index == 0) != (term == 0):
-            raise ValueError("Prefix index and term must both be zero for the empty sentinel")
+        _validate_prefix(index, term)
         persisted_term = self.term_at(index)
         if persisted_term is not None:
             return persisted_term == term
@@ -48,6 +100,19 @@ class SQLiteReplication:
         # If an append raced the first lookup, use the newer observation.
         entries = self.entries_from(index, limit=1)
         return bool(entries) and entries[0].term == term
+
+    def merge_entries(
+        self, prev_index: int, prev_term: int, entries: Sequence[cluster.LogEntry]
+    ) -> MergeResult:
+        """Durably reconcile a batch without advancing commitment or application."""
+        _validate_prefix(prev_index, prev_term)
+        if prev_index + len(entries) > _MAX_LOG_COUNTER:
+            raise ValueError("Incoming log indexes exceed the SQLite integer range")
+        # Use the same structural checks as storage, even for entries we won't write.
+        _RaftLog._sequential_rows(entries, prev_index + 1, prev_term)
+        with self._storage.log_write_transaction() as log:
+            result = _merge_scoped(log, prev_index, prev_term, entries)
+        return result
 
     def advance_commit(self, through_index: int) -> None:
         """Persist a commitment already authorized by consensus."""
