@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
-from threading import Event
+from threading import Event, get_ident, local
 
 import pytest
 
@@ -573,6 +573,61 @@ def test_application_missing_committed_entry_propagates_storage_error(
     assert replication.progress() == LogProgress(3, 2, 2, 0)
 
 
+def test_later_mutation_commit_failure_preserves_first_outcome(
+    storage: SQLiteStorage, path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = bid(1, "first", 60_000), bid(2, "second", 65_000)
+    attempted = []
+
+    def script(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
+        result = accept_bid(entry, tx)
+        attempted.append(entry.log_index)
+        return result
+
+    machine = ScriptedMachine(script)
+    replication = SQLiteReplication(storage, machine)
+    replication.merge_entries(0, 0, (first, second))
+    replication.advance_commit(2)
+    connect = sqlite3.connect
+    denied = []
+
+    def connect_with_denied_commit(*args, **kwargs) -> sqlite3.Connection:
+        connection = connect(*args, **kwargs)
+        applying = False
+
+        def authorize(action, table, column, *_):
+            nonlocal applying
+            if action == sqlite3.SQLITE_UPDATE and (table, column) == ("replication_progress", "last_applied"):
+                applying = True
+            if applying and action == sqlite3.SQLITE_TRANSACTION and table == "COMMIT" and attempted == [1, 2]:
+                denied.append(attempted[-1])
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        return connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect_with_denied_commit)
+        with pytest.raises(StorageError) as caught:
+            replication.apply_committed(2)
+    assert isinstance(caught.value.__cause__, sqlite3.Error)
+    assert denied == [2]
+
+    resumed = SQLiteReplication(SQLiteStorage.open(path), machine)
+    assert resumed.progress() == LogProgress(2, 2, 2, 1)
+    assert resumed.auction_snapshot(AUCTION_ID) == AuctionSnapshot(accepted(first).auction, 1)
+    assert resumed.recorded_request("first") == RecordedRequest(first.bid, accepted(first))
+    assert resumed.result_at(1) == accepted(first)
+    assert resumed.recorded_request("second") is None
+    assert resumed.result_at(2) is None
+    resumed.apply_committed(2)
+    assert attempted == [1, 2, 2]
+    assert resumed.auction_snapshot(AUCTION_ID) == AuctionSnapshot(accepted(second).auction, 2)
+    assert resumed.recorded_request("second") == RecordedRequest(second.bid, accepted(second))
+    assert resumed.result_at(2) == accepted(second)
+
+
 @pytest.mark.parametrize("advance", [False, True])
 def test_application_uses_durable_progress_if_storage_returns_none(
     replication: SQLiteReplication, storage: SQLiteStorage, monkeypatch: pytest.MonkeyPatch, advance: bool
@@ -616,23 +671,41 @@ def test_concurrent_application_calls_stay_within_their_targets(
     replication = SQLiteReplication(storage, ScriptedMachine(record))
     _seed_application_log(replication, committed=6, tail=7)
     real_lock = replication._application_lock
+    read_progress = storage.progress
+    worker = local()
 
     # Observe the second attempt without changing what the real lock protects.
     class TracedLock:
+        owner: int | None = None
+
         def __enter__(self):
             if real_lock.locked():
                 second_attempted_lock.set()
             assert real_lock.acquire(timeout=10)
+            self.owner = get_ident()
 
         def __exit__(self, *exc):
+            self.owner = None
             real_lock.release()
 
-    monkeypatch.setattr(replication, "_application_lock", TracedLock())
+    lock = TracedLock()
+
+    def check_progress() -> LogProgress:
+        if getattr(worker, "applying", False):
+            assert lock.owner == get_ident(), "application progress must be checked under its own lock"
+        return read_progress()
+
+    def apply(target: int) -> None:
+        worker.applying = True
+        replication.apply_committed(target)
+
+    monkeypatch.setattr(replication, "_application_lock", lock)
+    monkeypatch.setattr(storage, "progress", check_progress)
     with ThreadPoolExecutor(max_workers=2) as executor:
-        first = executor.submit(replication.apply_committed, first_target)
+        first = executor.submit(apply, first_target)
         try:
             assert started_application.wait(timeout=10)
-            second = executor.submit(replication.apply_committed, second_target)
+            second = executor.submit(apply, second_target)
             assert second_attempted_lock.wait(timeout=10)
             assert replication.progress() == LogProgress(7, 2, 6, 0)
         finally:
@@ -834,3 +907,39 @@ def test_local_reads_remain_available_and_coherent_during_application(storage: S
     assert replication.auction_snapshot(AUCTION_ID) == AuctionSnapshot(accepted(later).auction, 2)
     assert replication.result_at(2) == accepted(later)
     assert replication.recorded_request("later") == RecordedRequest(later.bid, accepted(later))
+
+
+@pytest.mark.parametrize(("method", "argument", "table"), [
+    ("result_at", 1, "applied_results"),
+    ("auction_snapshot", AUCTION_ID, "auctions"),
+    ("recorded_request", "bid", "processed_requests"),
+])
+def test_local_reads_propagate_sqlite_read_failures(
+    storage: SQLiteStorage, monkeypatch: pytest.MonkeyPatch, method: str, argument: object, table: str
+) -> None:
+    replication = SQLiteReplication(storage, ScriptedMachine(accept_bid))
+    replication.append_local(bid(1, "bid", 60_000))
+    replication.advance_commit(1)
+    replication.apply_committed(1)
+    read = getattr(replication, method)
+    before = read(argument)
+    assert before is not None
+    connect = sqlite3.connect
+
+    def connect_with_denied_read(*args, **kwargs) -> sqlite3.Connection:
+        connection = connect(*args, **kwargs)
+
+        def authorize(action, name, *_):
+            if action == sqlite3.SQLITE_READ and name == table:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        return connection
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", connect_with_denied_read)
+        with pytest.raises(StorageError) as caught:
+            read(argument)
+    assert isinstance(caught.value.__cause__, sqlite3.Error)
+    assert read(argument) == before

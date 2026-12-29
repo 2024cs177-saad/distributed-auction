@@ -6,7 +6,7 @@ This academic project designs a fault-tolerant auction for concurrent clients. C
 
 The bid contract identifies bidders by a full UUID generated once per client profile and reused across sessions. A user-selected display name can be shared by different bidders. The planned CLI presents winners as `Winner: Bob (A82F91BC...)`; the short prefix is for display only. See [bidder identity and winner display](docs/INTERFACES.md#bidder-identity-and-winner-display).
 
-**Current status: SQLite storage completed and tested locally.** The protobuf schemas, Python interfaces, and example configurations are present. Per-node storage has tests for durable Raft state, atomic auction application with scripted callbacks, crash recovery, and concurrency. The full distributed auction service is still under development: replication, consensus, the production state machine, clients, and deployment are not yet integrated.
+**Current status: SQLite storage and local replication are implemented and tested as components.** The protobuf schemas, Python interfaces, and example configurations are present. The [replication core](docs/REPLICATION.md) reconciles local logs, tracks durable progress, applies committed entries with an injected state machine, and reads applied outcomes. The full distributed auction service is still under development: the consensus, production state machine, clients, and deployment are not yet integrated end to end.
 
 The design uses one Python process per replica, unary gRPC/protobuf, a custom Raft-style replicated state machine, SQLite per node, and Lamport clocks for tracing. A three-node cluster needs two nodes for a majority; the recommended five-node demonstration needs three. Docker Compose is planned alongside native Python processes. The five planned fault demonstrations cover leader crash during writes, partitions and healing, clock skew, follower restart, and conflicting bids.
 
@@ -33,7 +33,7 @@ Contract tests check schemas, imports, serialization, example configurations, an
 ## Repository and workflow
 
 - [proto/](proto/): versioned wire contracts.
-- [src/](src/): SQLite storage, shared Python interfaces, and server integration placeholders.
+- [src/](src/): SQLite storage, local replication, shared Python interfaces, and server integration placeholders.
 - [client/](client/): CLI and workload runner placeholders.
 - [configs/](configs/): three-node and five-node examples.
 - [scripts/](scripts/): protobuf generation.
