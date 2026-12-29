@@ -419,12 +419,16 @@ class RaftConsensus:
     def _require_working_storage(self, seen_term: int = 0) -> None:
         """After a storage failure, check again. Raises StorageError while it lasts.
 
-        Call this before acting on any message, with the term it carries. Otherwise
-        an old message could be saved in place of the higher term still waiting.
+        Call this before acting on any message, with the term it carries. A higher
+        term is kept even while the node is stopped. Otherwise the node could forget
+        it and take part in an older term after the storage works again.
         """
         if self._unsaved_term is not None:
             self._retry_save(seen_term)
         if self._log_failed:
+            # The term is stored apart from the log, so save it before the check fails.
+            if seen_term > self._term:
+                self._adopt_term(seen_term)
             self._check_whole_log()
 
     def _retry_save(self, seen_term: int) -> None:
