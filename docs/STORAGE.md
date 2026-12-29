@@ -141,6 +141,8 @@ The final highest bid is still LKR 60,000. The state machine classifies exact re
 
 `recorded_request()` reads the original and progress in the same SQLite snapshot. It returns `None` for an unknown request with valid progress, and raises `StorageError` if the original index exceeds `last_applied`. Private application reads can see their own staged request before advancing that watermark.
 
+`result_at()` uses one snapshot for the applied watermark and outcome lookup. A positive index above `last_applied` or an existing applied NoOp without a result returns `None`. An applied mutation returns its persisted result, including the original outcome index on a retry. A missing log row inside the applied prefix, or a missing result for an applied mutation, raises `StorageError`. This checks the requested position, not the entire log; startup continuity validation and consensus suspension after detected corruption are separate.
+
 ## 10. Atomic application
 
 ```mermaid
@@ -227,7 +229,7 @@ All methods below are on `SQLiteStorage`. Unless stated otherwise, missing or co
 | `apply_next_committed(state_machine)` | Return the applied index, or `None` if no work | Valid next committed entry and compliant callback; callback failures propagate and abort |
 | `auction_snapshot(auction_id)` | Return `AuctionSnapshot(auction_or_none, applied_index)` | Nonblank auction ID; no authority or quorum guarantee |
 | `recorded_request(request_id)` | Return applied original `RecordedRequest` or `None` | Nonblank request ID; invalid progress, a broken linked record, or an original index above `last_applied` is an error |
-| `result_at(index)` | Return detached per-index `ClientResult`, or `None` for NoOp, missing or unapplied entry | Positive index; missing result for an existing applied mutation is an error |
+| `result_at(index)` | Return detached per-index `ClientResult`, or `None` above `last_applied` or for an applied NoOp without a result | Positive index; a missing applied log row or a missing applied mutation result raises `StorageError` |
 
 The public class is not the full `Replication` protocol. For integration, use the scoped log handle for reconciliation and `StateMachine.apply(entry, transaction)` for application. Do not call private row helpers from consensus, RPC handlers, or client code.
 

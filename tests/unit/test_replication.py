@@ -754,6 +754,21 @@ def test_local_reads_on_empty_log(replication: SQLiteReplication) -> None:
     assert replication.progress() == LogProgress(0, 0, 0, 0)
 
 
+def test_result_lookup_propagates_missing_applied_entry(
+    replication: SQLiteReplication, path: Path
+) -> None:
+    _seed_application_log(replication, committed=3, tail=3)
+    replication.apply_committed(3)
+    assert replication.result_at(2) is None
+    before = replication.progress()
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DELETE FROM raft_log WHERE log_index = 2")
+    with pytest.raises(StorageError, match="Missing applied log entry at index 2"):
+        replication.result_at(2)
+    assert replication.result_at(1) is None
+    assert replication.progress() == before
+
+
 @pytest.mark.parametrize("index", [0, -1, True, False, 1.0, "1", _MAX_COUNTER + 1])
 def test_result_read_rejects_invalid_index(replication: SQLiteReplication, index: object) -> None:
     with pytest.raises(ValueError, match="result index"):

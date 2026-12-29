@@ -12,6 +12,7 @@ from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
 from src.contracts import AuctionTransaction, Mutation, RecordedRequest, StorageError
 from src.storage import SQLiteStorage, _AuctionRows
+from tests.integration.storage_scenarios import ScriptedMachine, accept_bid, bid as bid_entry
 
 _BIDDER = "a82f91bc-87e6-4b86-9244-d2d2eab00948"
 
@@ -400,6 +401,52 @@ def test_missing_result_for_applied_mutation_is_corruption(bid_log: SQLiteStorag
     mark_applied(path, 1)
     with pytest.raises(StorageError, match="Missing result for applied mutation"):
         bid_log.result_at(1)
+
+
+@pytest.mark.parametrize("kind", ["mutation", "no-op", "orphaned-result"])
+def test_missing_applied_log_entry_is_corruption(storage: SQLiteStorage, path: Path, kind: str) -> None:
+    entries = [bid_entry(i, f"bid-{i}", 60_000 + i) for i in range(1, 4)]
+    if kind == "no-op":
+        entries[1] = cluster.LogEntry(log_index=2, term=2, no_op=cluster.NoOp())
+
+    def apply(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult | None:
+        if entry.WhichOneof("command") == "no_op":
+            return None
+        return accept_bid(entry, tx)
+
+    storage.append_entries(entries)
+    storage.advance_commit(3)
+    machine = ScriptedMachine(apply)
+    for index in range(1, 4):
+        assert storage.apply_next_committed(machine) == index
+    original = storage.recorded_request("bid-2")
+    if kind == "no-op":
+        assert original is None and storage.result_at(2) is None
+    else:
+        assert original is not None and storage.result_at(2) == original.result
+    progress = storage.progress()
+
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        with conn:
+            conn.execute("DELETE FROM processed_requests WHERE original_log_index = 2")
+            if kind != "orphaned-result":
+                conn.execute("DELETE FROM applied_results WHERE log_index = 2")
+            conn.execute("DELETE FROM raft_log WHERE log_index = 2")
+        before = tuple(conn.iterdump())
+
+        message = (
+            "Missing original or applied log entry at index 2"
+            if kind == "orphaned-result" else "Missing applied log entry at index 2"
+        )
+        with pytest.raises(StorageError, match=message):
+            storage.result_at(2)
+        assert storage.progress() == progress
+        assert tuple(conn.iterdump()) == before
+
+    reopen_error = "Foreign key check failed" if kind == "orphaned-result" else "not contiguous"
+    with pytest.raises(StorageError, match=reopen_error):
+        SQLiteStorage.open(path)
 
 
 def test_failed_mapping_insert_rolls_back_only_the_request_operation(

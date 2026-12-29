@@ -842,7 +842,9 @@ class SQLiteStorage:
             result = _AuctionRows(connection).get_result(index)
             if result is None:
                 entry = log.entry_at(index)
-                if entry is not None and entry.WhichOneof("command") != "no_op":
+                if entry is None:
+                    raise StorageError(f"Missing applied log entry at index {index}")
+                if entry.WhichOneof("command") != "no_op":
                     raise StorageError(f"Missing result for applied mutation at index {index}")
             return result
 
