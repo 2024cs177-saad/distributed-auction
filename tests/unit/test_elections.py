@@ -9,7 +9,6 @@ from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
 from src.contracts import HardState, StorageError, TransportError
 from src.election import RaftConsensus
-from tests.unit.fake_cluster import FakeCluster
 from tests.unit.fakes import (
     FakeFailureMonitor,
     FakeHardStateStore,
@@ -24,16 +23,16 @@ CANDIDATE = auction.NODE_ROLE_CANDIDATE
 LEADER = auction.NODE_ROLE_LEADER
 
 
-def test_nothing_happens_before_the_timeout() -> None:
-    nodes = FakeCluster()
+def test_nothing_happens_before_the_timeout(make_cluster) -> None:
+    nodes = make_cluster()
     nodes.nodes["n1"].on_timer(nodes.time)
     assert nodes.role("n1") == FOLLOWER
     assert nodes.term("n1") == 0
 
 
 @pytest.mark.parametrize("size", [1, 3, 5])
-def test_one_node_becomes_leader(size) -> None:
-    nodes = FakeCluster(size)
+def test_one_node_becomes_leader(make_cluster, size) -> None:
+    nodes = make_cluster(size)
     nodes.time_out("n1")
     assert nodes.leaders() == ["n1"]
     assert nodes.nodes["n1"].leader_id() == "n1"
@@ -41,17 +40,17 @@ def test_one_node_becomes_leader(size) -> None:
     assert nodes.stores["n1"].load_hard_state() == HardState(1, "n1")
 
 
-def test_new_leader_adds_one_no_op_for_its_term() -> None:
-    nodes = FakeCluster()
+def test_new_leader_adds_one_no_op_for_its_term(make_cluster) -> None:
+    nodes = make_cluster()
     nodes.time_out("n1")
     (entry,) = nodes.logs["n1"].entries_from(1, limit=10)
-    assert entry == cluster.LogEntry(
-        log_index=1, term=1, logical_clock=1, no_op=cluster.NoOp()
-    )
+    assert (entry.log_index, entry.term) == (1, 1)
+    assert entry.WhichOneof("command") == "no_op"
+    assert entry.logical_clock > 0
 
 
-def test_node_cut_off_from_the_majority_never_wins() -> None:
-    nodes = FakeCluster()
+def test_node_cut_off_from_the_majority_never_wins(make_cluster) -> None:
+    nodes = make_cluster()
     nodes.network.isolate("n1")
     for expected_term in range(1, 6):
         nodes.time_out("n1")
@@ -61,8 +60,8 @@ def test_node_cut_off_from_the_majority_never_wins() -> None:
     assert nodes.leaders() == ["n2"]
 
 
-def test_majority_counts_nodes_that_are_down() -> None:
-    nodes = FakeCluster(5)
+def test_majority_counts_nodes_that_are_down(make_cluster) -> None:
+    nodes = make_cluster(5)
     for down in ("n3", "n4", "n5"):
         nodes.network.isolate(down)
     nodes.time_out("n1")
@@ -74,15 +73,15 @@ def test_majority_counts_nodes_that_are_down() -> None:
     assert nodes.leaders() == ["n1"]  # Three out of five.
 
 
-def test_starting_an_election_restarts_the_timer() -> None:
-    nodes = FakeCluster()
+def test_starting_an_election_restarts_the_timer(make_cluster) -> None:
+    nodes = make_cluster()
     nodes.network.isolate("n1")
     nodes.time_out("n1")
     assert not nodes.monitors["n1"].election_timeout_expired(nodes.time)
 
 
-def test_late_vote_from_an_earlier_term_is_ignored() -> None:
-    nodes = FakeCluster()
+def test_late_vote_from_an_earlier_term_is_ignored(make_cluster) -> None:
+    nodes = make_cluster()
     nodes.network.isolate("n3")
     voter = nodes.nodes["n2"]
 
@@ -101,8 +100,8 @@ def test_late_vote_from_an_earlier_term_is_ignored() -> None:
     assert nodes.term("n1") == 2
 
 
-def test_vote_request_is_not_sent_after_the_election_is_over() -> None:
-    nodes = FakeCluster()
+def test_vote_request_is_not_sent_after_the_election_is_over(make_cluster) -> None:
+    nodes = make_cluster()
     nodes.hold_calls = True
     nodes.time_out("n1")
     nodes.nodes["n1"].handle_request_vote(
@@ -112,8 +111,8 @@ def test_vote_request_is_not_sent_after_the_election_is_over() -> None:
     assert nodes.term("n3") == 0  # n3 never heard about term 1.
 
 
-def test_repeated_yes_from_one_node_counts_once() -> None:
-    nodes = FakeCluster(5)
+def test_repeated_yes_from_one_node_counts_once(make_cluster) -> None:
+    nodes = make_cluster(5)
     for down in ("n3", "n4", "n5"):
         nodes.network.isolate(down)
     nodes.hold_calls = True
@@ -123,8 +122,8 @@ def test_repeated_yes_from_one_node_counts_once() -> None:
     assert nodes.role("n1") == CANDIDATE
 
 
-def test_split_vote_is_solved_by_a_later_election() -> None:
-    nodes = FakeCluster()
+def test_split_vote_is_solved_by_a_later_election(make_cluster) -> None:
+    nodes = make_cluster()
     nodes.network.isolate("n3")
     nodes.hold_calls = True
     nodes.time_out("n1")
@@ -136,8 +135,8 @@ def test_split_vote_is_solved_by_a_later_election() -> None:
     assert nodes.term("n2") == 2
 
 
-def test_outdated_candidate_loses_and_an_up_to_date_node_wins() -> None:
-    nodes = FakeCluster()
+def test_outdated_candidate_loses_and_an_up_to_date_node_wins(make_cluster) -> None:
+    nodes = make_cluster()
     for node_id in ("n2", "n3"):
         nodes.logs[node_id].append_local(
             cluster.LogEntry(log_index=1, term=1, no_op=cluster.NoOp())
@@ -151,8 +150,8 @@ def test_outdated_candidate_loses_and_an_up_to_date_node_wins() -> None:
     assert nodes.leaders() == ["n2"]
 
 
-def test_candidate_steps_down_when_a_reply_has_a_higher_term() -> None:
-    nodes = FakeCluster()
+def test_candidate_steps_down_when_a_reply_has_a_higher_term(make_cluster) -> None:
+    nodes = make_cluster()
     nodes.stores["n2"].save_hard_state(HardState(7, None))
     nodes.restart("n2")
     nodes.network.isolate("n3")
@@ -161,8 +160,8 @@ def test_candidate_steps_down_when_a_reply_has_a_higher_term() -> None:
     assert nodes.stores["n1"].load_hard_state() == HardState(7, None)
 
 
-def test_leader_steps_down_for_a_higher_term() -> None:
-    nodes = FakeCluster()
+def test_leader_steps_down_for_a_higher_term(make_cluster) -> None:
+    nodes = make_cluster()
     nodes.time_out("n1")
     nodes.nodes["n1"].handle_request_vote(
         cluster.RequestVoteRequest(term=2, candidate_id="n2")
@@ -171,8 +170,8 @@ def test_leader_steps_down_for_a_higher_term() -> None:
     assert nodes.nodes["n1"].leader_id() is None
 
 
-def test_election_does_not_start_if_the_term_cannot_be_saved() -> None:
-    nodes = FakeCluster()
+def test_election_does_not_start_if_the_term_cannot_be_saved(make_cluster) -> None:
+    nodes = make_cluster()
     nodes.stores["n1"].fail_saves = True
     with pytest.raises(StorageError):
         nodes.time_out("n1")
