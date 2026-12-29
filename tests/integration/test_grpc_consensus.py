@@ -7,6 +7,7 @@ import time
 import pytest
 
 from proto import auction_pb2 as auction
+from proto import cluster_pb2 as cluster
 from src.cluster_service import ClusterService
 from src.contracts import StorageError
 from src.election import RaftConsensus
@@ -20,6 +21,35 @@ from tests.unit.fakes import (
 from tests.unit.grpc_cluster import start_server
 
 NODE_IDS = ("n1", "n2", "n3")
+
+
+class LeadershipRecord:
+    """Remembers which nodes led each term, including leaders that were soon replaced."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._leaders: dict[int, set[str]] = {}
+
+    def add(self, term: int, node_id: str) -> None:
+        with self._lock:
+            self._leaders.setdefault(term, set()).add(node_id)
+
+    def check_one_leader_per_term(self) -> None:
+        with self._lock:
+            assert self._leaders
+            assert all(len(nodes) == 1 for nodes in self._leaders.values()), self._leaders
+
+
+class RecordedLog(FakeReplication):
+    """Only a leader calls append_local, first of all with the no-op of its new term."""
+
+    def __init__(self, node_id: str, record: LeadershipRecord) -> None:
+        super().__init__()
+        self._node_id, self._record = node_id, record
+
+    def append_local(self, entry: cluster.LogEntry) -> None:
+        super().append_local(entry)
+        self._record.add(entry.term, self._node_id)
 
 
 class TimedMonitor(FakeFailureMonitor):
@@ -39,21 +69,21 @@ class TimedMonitor(FakeFailureMonitor):
 class RunningNode:
     """What node.py will do later: a server and a timer loop around consensus."""
 
-    def __init__(self, node_id: str, cluster: "LiveCluster") -> None:
+    def __init__(self, node_id: str, nodes: "LiveCluster") -> None:
         clock = FakeLogicalClock()
         peers = [peer_id for peer_id in NODE_IDS if peer_id != node_id]
         self.transport = GrpcPeerTransport(
-            {peer_id: cluster.addresses[peer_id] for peer_id in peers}, clock=clock
+            {peer_id: nodes.addresses[peer_id] for peer_id in peers}, clock=clock
         )
         self.consensus = RaftConsensus(
-            node_id, peers, hard_state_store=cluster.stores[node_id],
-            replication=cluster.logs[node_id], clock=clock, monitor=TimedMonitor(),
+            node_id, peers, hard_state_store=nodes.stores[node_id],
+            replication=nodes.logs[node_id], clock=clock, monitor=TimedMonitor(),
             transport=self.transport,
         )
         self.server, address = start_server(
-            ClusterService(self.consensus, clock), cluster.addresses[node_id]
+            ClusterService(self.consensus, clock), nodes.addresses[node_id]
         )
-        assert address == cluster.addresses[node_id]
+        assert address == nodes.addresses[node_id]
         self._stopped = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -75,7 +105,8 @@ class RunningNode:
 class LiveCluster:
     def __init__(self) -> None:
         self.stores = {node_id: FakeHardStateStore() for node_id in NODE_IDS}
-        self.logs = {node_id: FakeReplication() for node_id in NODE_IDS}
+        self.leadership = LeadershipRecord()
+        self.logs = {node_id: RecordedLog(node_id, self.leadership) for node_id in NODE_IDS}
         self.addresses = {}
         for node_id in NODE_IDS:  # Reserve a free port for each node.
             server, self.addresses[node_id] = start_server(ClusterService(None, None))
@@ -102,22 +133,13 @@ class LiveCluster:
             time.sleep(0.01)
         raise AssertionError(f"no agreement: {states}")
 
-    def check_one_leader_per_term(self) -> None:
-        # Each new leader appends one no-op of its own term to its own log.
-        winners: dict[int, set[int]] = {}
-        for log in self.logs.values():
-            for entry in log.entries_from(1, limit=1000):
-                winners.setdefault(entry.term, set()).add(entry.logical_clock)
-        assert winners
-        assert all(len(clocks) == 1 for clocks in winners.values())
-
 
 @pytest.fixture
 def live():
-    cluster = LiveCluster()
-    yield cluster
-    for node_id in list(cluster.running):
-        cluster.stop(node_id)
+    nodes = LiveCluster()
+    yield nodes
+    for node_id in list(nodes.running):
+        nodes.stop(node_id)
 
 
 def test_leader_stays_and_is_replaced_after_a_crash(live) -> None:
@@ -133,7 +155,7 @@ def test_leader_stays_and_is_replaced_after_a_crash(live) -> None:
     live.start(leader)  # Same address, same saved state.
     _, final_term = live.wait_for_agreement()
     assert final_term >= new_term
-    live.check_one_leader_per_term()
+    live.leadership.check_one_leader_per_term()
 
 
 def test_no_leader_without_a_majority_until_a_node_returns(live) -> None:
@@ -146,4 +168,14 @@ def test_no_leader_without_a_majority_until_a_node_returns(live) -> None:
     assert last.consensus.status().role != auction.NODE_ROLE_LEADER
     live.start(follower)
     live.wait_for_agreement()
-    live.check_one_leader_per_term()
+    live.leadership.check_one_leader_per_term()
+
+
+def test_two_leaders_in_one_term_are_noticed_even_with_equal_clocks() -> None:
+    record = LeadershipRecord()
+    entry = cluster.LogEntry(log_index=1, term=4, logical_clock=5, no_op=cluster.NoOp())
+    RecordedLog("n1", record).append_local(entry)
+    record.check_one_leader_per_term()
+    RecordedLog("n2", record).append_local(entry)
+    with pytest.raises(AssertionError):
+        record.check_one_leader_per_term()

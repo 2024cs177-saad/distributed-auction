@@ -146,6 +146,9 @@ class FakeReplication:
     Applying a mutation records an OK result without running auction rules.
     auction_snapshot and recorded_request are left out: only the auction
     service calls them, never consensus.
+
+    Set `lost_index` to damage the log: that entry is gone, but later ones remain.
+    Like the real storage, this is only noticed by calls that need the entry.
     """
 
     def __init__(self) -> None:
@@ -154,6 +157,7 @@ class FakeReplication:
         self._commit_index = 0
         self._last_applied = 0
         self._results: dict[int, auction.ClientResult] = {}
+        self.lost_index: int | None = None
 
     def progress(self) -> LogProgress:
         with self._lock:
@@ -169,13 +173,20 @@ class FakeReplication:
         with self._lock:
             if index == 0:
                 return 0
+            if index == self.lost_index:
+                return None
             return self._log[index - 1].term if index <= len(self._log) else None
 
     def entries_from(self, index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]:
         _require(index >= 1, "index must be at least 1")
         _require(limit >= 1, "limit must be at least 1")
         with self._lock:
+            self._check_not_lost(index, index + limit - 1)
             return tuple(_copy(entry) for entry in self._log[index - 1 : index - 1 + limit])
+
+    def _check_not_lost(self, first: int, last: int) -> None:
+        if self.lost_index is not None and first <= self.lost_index <= last:
+            raise StorageError(f"gap in the log at index {self.lost_index}")
 
     def append_local(self, entry: cluster.LogEntry) -> None:
         with self._lock:
@@ -194,6 +205,7 @@ class FakeReplication:
         _require((prev_index == 0) == (prev_term == 0), "index 0 and term 0 go together")
         _check_batch(prev_index, prev_term, entries)
         with self._lock:
+            self._check_not_lost(prev_index, prev_index + len(entries))
             if not self.matches_prefix(prev_index, prev_term):
                 return MergeResult(matched=False, match_index=None)
             for position, entry in enumerate(entries, start=prev_index):
@@ -220,6 +232,7 @@ class FakeReplication:
         _require(through_index >= 0, "through_index must not be negative")
         with self._lock:
             _require(through_index <= self._commit_index, "cannot apply beyond the commit")
+            self._check_not_lost(self._last_applied + 1, through_index)
             while self._last_applied < through_index:
                 entry = self._log[self._last_applied]
                 kind = entry.WhichOneof("command")
@@ -352,4 +365,5 @@ def _check_batch(
         _require(entry.log_index == expected_index, f"expected log index {expected_index}")
         _require(entry.term >= max(prev_term, 1), "entry term is zero or goes back")
         _require(entry.WhichOneof("command") is not None, "entry has no command")
+        _require(entry.no_op.ByteSize() == 0, "a no-op must be empty")
         prev_term = entry.term

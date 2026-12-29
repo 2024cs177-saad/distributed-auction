@@ -1,4 +1,4 @@
-"""A node that cannot save its term or vote must take no part in consensus."""
+"""A node that cannot trust its saved state or its log must take no part in consensus."""
 
 import threading
 
@@ -230,5 +230,115 @@ def test_recovery_preserves_vote_already_written_to_disk(kind) -> None:
         late.node.handle_request_vote(vote_request(term=10, candidate="n2"))
     late.store.save_hard_state = save
     late.arrive("n3", term=4)
+    late.arrive("n2", term=4)
     assert late.store.load_hard_state() == HardState(10, "n2")
     assert not late.node.handle_request_vote(vote_request(term=10, candidate="n3")).vote_granted
+
+
+# A log that cannot be read or written.
+
+
+def append(term: int, prev: int, *indexes: int, commit: int = 0) -> cluster.AppendEntriesRequest:
+    """Entries of term 1 from leader n2."""
+    return cluster.AppendEntriesRequest(
+        term=term, leader_id="n2", prev_log_index=prev, prev_log_term=min(prev, 1),
+        leader_commit=commit,
+        entries=[
+            cluster.LogEntry(log_index=index, term=1, logical_clock=1, no_op=cluster.NoOp())
+            for index in indexes
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "finds_the_gap",
+    [append(1, 2, 3), append(1, 1, 2, 3), append(1, 3, commit=3)],
+    ids=["entry before", "entry inside", "applying"],
+)
+def test_log_with_a_missing_entry_is_never_confirmed_after_it_is_found(finds_the_gap) -> None:
+    nodes = FakeCluster()
+    node, log, monitor = nodes.nodes["n1"], nodes.logs["n1"], nodes.monitors["n1"]
+    assert node.handle_append_entries(append(1, 0, 1, 2, 3)).match_index == 3
+    log.lost_index = 2
+    with pytest.raises(StorageError):
+        node.handle_append_entries(finds_the_gap)
+
+    resets, term = monitor.reset_count, nodes.term("n1")
+    for _ in range(3):
+        with pytest.raises(StorageError):
+            node.handle_append_entries(append(1, 3))  # Matches entry 3, but 2 is missing.
+        with pytest.raises(StorageError):
+            node.handle_request_vote(vote_request(term=term + 1))
+        with pytest.raises(StorageError):
+            nodes.time_out("n1")
+        assert node.leader_id() is None
+    assert (monitor.reset_count, nodes.term("n1")) == (resets, term)
+    assert nodes.term("n2") == nodes.term("n3") == 0  # It asked nobody for a vote.
+
+    log.lost_index = None
+    assert node.handle_append_entries(append(1, 3)).match_index == 3
+
+
+def test_missing_entry_is_found_anywhere_in_a_long_log() -> None:
+    nodes = FakeCluster()
+    node, log = nodes.nodes["n1"], nodes.logs["n1"]
+    node.handle_append_entries(append(1, 0, *range(1, 901)))
+    for lost in (1, 200, 201, 555, 899):
+        log.lost_index = lost
+        with pytest.raises(StorageError):
+            node.handle_append_entries(append(1, lost - 1, lost))
+        with pytest.raises(StorageError):
+            node.handle_append_entries(append(1, 900))
+        log.lost_index = None
+        assert node.handle_append_entries(append(1, 900)).match_index == 900
+
+
+def test_short_log_problem_does_not_stop_the_node_for_good() -> None:
+    nodes = FakeCluster()
+    node, log = nodes.nodes["n1"], nodes.logs["n1"]
+    merge = log.merge_entries
+
+    def fail(*_):
+        raise StorageError("disk is busy")
+
+    log.merge_entries = fail
+    with pytest.raises(StorageError):
+        node.handle_append_entries(append(1, 0, 1))
+    log.merge_entries = merge
+    assert node.handle_append_entries(append(1, 0, 1)).match_index == 1
+    assert node.leader_id() == "n2"
+
+
+def test_leader_with_a_missing_entry_stops_leading() -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    nodes.logs["n1"].append_local(
+        cluster.LogEntry(log_index=2, term=1, logical_clock=1, no_op=cluster.NoOp())
+    )
+    nodes.time_out("n1")
+    nodes.nodes["n1"]._next_index = {"n2": 2, "n3": 2}
+    nodes.logs["n1"].lost_index = 1
+    resets = count_timer_resets(nodes)
+    for _ in range(3):
+        with pytest.raises(StorageError):
+            nodes.heartbeat("n1")
+    assert nodes.role("n1") == FOLLOWER
+    assert count_timer_resets(nodes) == resets
+    nodes.time_out("n2")
+    assert nodes.leaders() == ["n2"]
+
+
+def test_candidate_that_cannot_write_its_log_does_not_lead() -> None:
+    nodes = FakeCluster()
+    log = nodes.logs["n1"]
+    append_local = log.append_local
+
+    def fail(_):
+        raise StorageError("disk is full")
+
+    log.append_local = fail
+    nodes.time_out("n1")
+    assert nodes.leaders() == []
+    log.append_local = append_local
+    nodes.time_out("n1")
+    assert nodes.leaders() == ["n1"]

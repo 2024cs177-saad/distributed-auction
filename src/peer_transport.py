@@ -99,16 +99,17 @@ class GrpcPeerTransport:
         message.CopyFrom(request)
         correlation_id = uuid.uuid4().hex
 
-        remaining = deadline - self._now()
-        if remaining <= 0:
-            raise TransportError(f"deadline passed before sending {method} to {peer_id}")
+        send = getattr(self._stubs[peer_id], method)
+        self._time_left(deadline, f"before sending {method} to {peer_id}")
         message.logical_clock = self._clock.tick()
         logger.debug(
             "send %s peer=%s term=%d clock=%d correlation_id=%s",
             method, peer_id, message.term, message.logical_clock, correlation_id,
         )
+        # Preparing may have been slow, so check again with nothing left to do but send.
+        remaining = self._time_left(deadline, f"before sending {method} to {peer_id}")
         try:
-            response = getattr(self._stubs[peer_id], method)(
+            response = send(
                 message, timeout=remaining, metadata=((CORRELATION_ID, correlation_id),)
             )
         except grpc.RpcError as error:
@@ -128,4 +129,13 @@ class GrpcPeerTransport:
             "receive %s reply peer=%s term=%d clock=%d correlation_id=%s",
             method, peer_id, response.term, clock, correlation_id,
         )
+        # The clock counts a late reply as received, but the caller must not use it.
+        self._time_left(deadline, f"before the reply to {method} from {peer_id} was ready")
         return response
+
+    def _time_left(self, deadline: float, moment: str) -> float:
+        """Seconds until the deadline. Raises TransportError once it has passed."""
+        remaining = deadline - self._now()
+        if remaining <= 0:
+            raise TransportError(f"deadline passed {moment}")
+        return remaining

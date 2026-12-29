@@ -14,6 +14,17 @@ def no_op(index: int, term: int) -> cluster.LogEntry:
     return cluster.LogEntry(log_index=index, term=term, no_op=cluster.NoOp())
 
 
+def invalid_no_op(index: int, term: int) -> cluster.LogEntry:
+    """A no-op with content, which can only be a field that this version does not know."""
+    entry = no_op(index, term)
+    entry.no_op.MergeFromString(b"\x08\x01")
+    return entry
+
+
+INVALID_NO_OP = invalid_no_op(1, 9)
+INVALID_NO_OP_AT_2 = invalid_no_op(2, 9)
+
+
 def append(
     term: int,
     leader: str = "n2",
@@ -214,6 +225,8 @@ def test_conflicting_uncommitted_entries_are_replaced(make_cluster) -> None:
         append(term=9, entries=(cluster.LogEntry(log_index=1, term=1),)),
         append(term=9, entries=(cluster.LogEntry(log_index=1, term=1, bid=auction.BidRequest()),)),
         append(term=1, leader="n3"),  # Term 1 already has leader n2.
+        append(term=9, entries=(INVALID_NO_OP,)),
+        append(term=9, leader="n3", entries=(no_op(1, 1), INVALID_NO_OP_AT_2)),
     ],
 )
 def test_malformed_request_changes_nothing(make_cluster, bad) -> None:

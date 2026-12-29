@@ -254,6 +254,44 @@ def test_passed_deadline_sends_nothing(connect) -> None:
     assert clock.value() == 0
 
 
+class SlowClock(FakeLogicalClock):
+    """Takes longer than the deadline of the tests below, before or after the call."""
+
+    def __init__(self, slow_step: str) -> None:
+        super().__init__()
+        self._slow_step = slow_step
+
+    def tick(self) -> int:
+        if self._slow_step == "tick":
+            time.sleep(0.4)
+        return super().tick()
+
+    def update(self, remote_clock: int) -> int:
+        if self._slow_step == "update":
+            time.sleep(0.4)
+        return super().update(remote_clock)
+
+
+@pytest.mark.parametrize("method", ["request_vote", "append_entries"])
+def test_slow_preparation_does_not_send_after_the_deadline(connect, method) -> None:
+    peer = ScriptedPeer()
+    transport = connect(peer, SlowClock("tick"))
+    request = VOTE if method == "request_vote" else APPEND
+    with pytest.raises(TransportError, match="before sending"):
+        getattr(transport, method)("n2", request, deadline=soon(0.3))
+    time.sleep(0.1)  # A message that was sent anyway would arrive by now.
+    assert peer.received == []
+
+
+def test_reply_after_the_deadline_is_not_used_but_moves_the_clock(connect) -> None:
+    peer, clock = ScriptedPeer(), SlowClock("update")
+    peer.reply = cluster.RequestVoteResponse(term=3, vote_granted=True, logical_clock=50)
+    with pytest.raises(TransportError, match="deadline passed before the reply"):
+        connect(peer, clock).request_vote("n2", VOTE, deadline=soon(0.3))
+    assert len(peer.received) == 1
+    assert clock.value() == 51
+
+
 def test_silent_peer_is_given_up_at_the_deadline(connect) -> None:
     peer = ScriptedPeer()
     peer.reply = cluster.RequestVoteResponse(term=3)

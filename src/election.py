@@ -5,7 +5,8 @@ follower side of log replication work so far; the leader does not send log
 entries or accept client proposals yet.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from functools import partial
 import logging
 import math
@@ -29,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 # Terms and indexes are uint64 on the wire, but SQLite stores signed 64-bit integers.
 _MAX_COUNTER = 2**63 - 1
+
+# How many entries to read at a time when checking the whole log.
+_LOG_CHECK_BATCH = 200
 
 Task = Callable[[], None]
 
@@ -84,8 +88,9 @@ class RaftConsensus:
         self._voted_for = saved.voted_for
         self._role = auction.NODE_ROLE_FOLLOWER
         self._leader_id: str | None = None
-        # Set while the disk cannot be trusted; the node then takes no part in consensus.
-        self._unsaved_term: int | None = None
+        # While either of these is set, the node takes no part in consensus.
+        self._unsaved_term: int | None = None  # A term that could not be saved.
+        self._log_failed = False  # The log gave an error and was not checked since.
         self._votes: set[str] = set()  # Who voted for this node in this term.
         # Leader only: the next entry to send, and the last entry known to be copied.
         self._next_index: dict[str, int] = {}
@@ -118,13 +123,14 @@ class RaftConsensus:
     def on_timer(self, now: float) -> None:
         """Call this often. Raises StorageError if local state cannot be saved or read."""
         with self._lock:
-            self._require_saved_state()
+            self._require_working_storage()
             if self._role == auction.NODE_ROLE_LEADER:
                 if now < self._next_heartbeat:
                     return
                 self._next_heartbeat = now + self._heartbeat_interval
                 send = self._send_heartbeat
-                requests = {peer_id: self._heartbeat_for(peer_id) for peer_id in self._peer_ids}
+                with self._log_errors_stop_node():
+                    requests = {peer: self._heartbeat_for(peer) for peer in self._peer_ids}
             elif self._monitor.election_timeout_expired(now):
                 send = self._ask_for_vote
                 requests = dict.fromkeys(self._peer_ids, self._start_election(now))
@@ -141,7 +147,7 @@ class RaftConsensus:
         self._validate_vote_request(request)
 
         with self._lock:
-            self._require_saved_state(request.term)
+            self._require_working_storage(request.term)
             self._monitor.record_peer_contact(request.candidate_id, self._now())
 
             # 2. Older term: the candidate is behind.
@@ -173,7 +179,7 @@ class RaftConsensus:
         self._validate_append_request(request)
 
         with self._lock:
-            self._require_saved_state(request.term)
+            self._require_working_storage(request.term)
             # A term has only one leader, so a second one is bad input too.
             if request.term == self._term and self._leader_id not in (None, request.leader_id):
                 raise ValueError(f"term {request.term} already has leader {self._leader_id}")
@@ -192,18 +198,19 @@ class RaftConsensus:
             self._monitor.record_leader_contact(request.leader_id, now)
             self._monitor.reset_election_deadline(now)
 
-            # 4. Entries may only be added after a matching earlier entry.
-            merged = self._replication.merge_entries(
-                request.prev_log_index, request.prev_log_term, request.entries
-            )
-            if not merged.matched:
-                return cluster.AppendEntriesResponse(term=self._term, success=False)
+            with self._log_errors_stop_node():
+                # 4. Entries may only be added after a matching earlier entry.
+                merged = self._replication.merge_entries(
+                    request.prev_log_index, request.prev_log_term, request.entries
+                )
+                if not merged.matched:
+                    return cluster.AppendEntriesResponse(term=self._term, success=False)
 
-            # 5. Entries past the matched index are not confirmed by this leader.
-            commit_index = min(request.leader_commit, merged.match_index)
-            if commit_index > self._replication.progress().last_applied:
-                self._replication.advance_commit(commit_index)
-                self._replication.apply_committed(commit_index)
+                # 5. Entries past the matched index are not confirmed by this leader.
+                commit_index = min(request.leader_commit, merged.match_index)
+                if commit_index > self._replication.progress().last_applied:
+                    self._replication.advance_commit(commit_index)
+                    self._replication.apply_committed(commit_index)
 
             # 6. Success: the leader learns how much of its log is stored here.
             return cluster.AppendEntriesResponse(
@@ -236,6 +243,10 @@ class RaftConsensus:
                 command != "no_op" and not getattr(entry, command).ListFields()
             ):
                 raise ValueError(f"entry {index} has no command")
+            # A NoOp has no fields, so any content is unknown data. Storage refuses
+            # it too, but only after the term, leader and timer have changed.
+            if command == "no_op" and entry.no_op.ByteSize() > 0:
+                raise ValueError(f"the no-op at index {index} is not empty")
             term = entry.term
         if term > request.term:
             raise ValueError("log entries cannot be newer than the leader's term")
@@ -274,7 +285,7 @@ class RaftConsensus:
     ) -> None:
         with self._lock:
             self._monitor.record_peer_contact(peer_id, self._now())
-            self._require_saved_state(response.term)
+            self._require_working_storage(response.term)
             if response.term > self._term:
                 self._adopt_term(response.term)
                 return
@@ -300,7 +311,7 @@ class RaftConsensus:
             )
             with self._lock:
                 self._monitor.record_peer_contact(peer_id, self._now())
-                self._require_saved_state(response.term)
+                self._require_working_storage(response.term)
                 if response.term > self._term:
                     self._adopt_term(response.term)
         except TransportError as error:
@@ -317,7 +328,8 @@ class RaftConsensus:
 
     def _start_election(self, now: float) -> cluster.RequestVoteRequest:
         """Move to the next term, vote for this node and build the vote request."""
-        progress = self._replication.progress()
+        with self._log_errors_stop_node():
+            progress = self._replication.progress()
         self._save_hard_state(self._term + 1, self._node_id)
         self._role = auction.NODE_ROLE_CANDIDATE
         self._leader_id = None
@@ -336,16 +348,17 @@ class RaftConsensus:
 
     def _become_leader(self) -> None:
         """Take over and add a no-op, which lets this term commit older entries."""
-        last_index = self._replication.progress().last_log_index
-        # Append first: if this fails, the node stays a candidate and can retry.
-        self._replication.append_local(
-            cluster.LogEntry(
-                log_index=last_index + 1,
-                term=self._term,
-                logical_clock=self._clock.tick(),
-                no_op=cluster.NoOp(),
+        # Append first: a node that cannot write its log must not lead.
+        with self._log_errors_stop_node():
+            last_index = self._replication.progress().last_log_index
+            self._replication.append_local(
+                cluster.LogEntry(
+                    log_index=last_index + 1,
+                    term=self._term,
+                    logical_clock=self._clock.tick(),
+                    no_op=cluster.NoOp(),
+                )
             )
-        )
         self._role = auction.NODE_ROLE_LEADER
         self._leader_id = self._node_id
         self._next_index = {peer_id: last_index + 1 for peer_id in self._peer_ids}
@@ -355,7 +368,8 @@ class RaftConsensus:
 
     def _candidate_log_is_current(self, request: cluster.RequestVoteRequest) -> bool:
         """Compare the last entry's term first; the index only breaks a tie."""
-        own = self._replication.progress()
+        with self._log_errors_stop_node():
+            own = self._replication.progress()
         return (request.last_log_term, request.last_log_index) >= (
             own.last_log_term,
             own.last_log_index,
@@ -377,6 +391,9 @@ class RaftConsensus:
     def _adopt_term(self, term: int) -> None:
         """Move to a higher term as a follower with no vote and no known leader."""
         self._save_hard_state(term, None)
+        self._step_down()
+
+    def _step_down(self) -> None:
         self._role = auction.NODE_ROLE_FOLLOWER
         self._leader_id = None
         self._votes = set()
@@ -387,9 +404,7 @@ class RaftConsensus:
             self._store.save_hard_state(HardState(term, voted_for))
         except (StorageError, ValueError) as error:
             # Without a working disk this node must not lead, vote or start elections.
-            self._role = auction.NODE_ROLE_FOLLOWER
-            self._leader_id = None
-            self._votes = set()
+            self._step_down()
             if self._unsaved_term is None:  # Log once, not on every retry.
                 logger.error("%s stopped: cannot save term %d: %s", self._node_id, term, error)
             self._unsaved_term = max(term, self._unsaved_term or 0)
@@ -401,20 +416,55 @@ class RaftConsensus:
         self._voted_for = voted_for
         self._unsaved_term = None
 
-    def _require_saved_state(self, seen_term: int = 0) -> None:
-        """After a failed save, try again. Raises StorageError while the disk still fails.
+    def _require_working_storage(self, seen_term: int = 0) -> None:
+        """After a storage failure, check again. Raises StorageError while it lasts.
 
         Call this before acting on any message, with the term it carries. Otherwise
         an old message could be saved in place of the higher term still waiting.
         """
-        if self._unsaved_term is None:
-            return
+        if self._unsaved_term is not None:
+            self._retry_save(seen_term)
+        if self._log_failed:
+            self._check_whole_log()
+
+    def _retry_save(self, seen_term: int) -> None:
         self._unsaved_term = max(self._unsaved_term, seen_term)
         # The failed save may still have reached the disk, so trust the disk, not memory.
         saved = self._store.load_hard_state()
         term = max(saved.term, self._unsaved_term)
         self._save_hard_state(term, saved.voted_for if saved.term == term else None)
         logger.info("%s can save again and is a follower in term %d", self._node_id, term)
+
+    @contextmanager
+    def _log_errors_stop_node(self) -> Iterator[None]:
+        """Wrap every use of the log that a decision depends on.
+
+        The error may mean that an entry is missing. Without this, the next heartbeat
+        could match a later entry and confirm a log that is known to be incomplete.
+        """
+        try:
+            yield
+        except StorageError as error:
+            self._step_down()
+            if not self._log_failed:  # Log once, not on every retry.
+                logger.error("%s stopped: its log failed: %s", self._node_id, error)
+            self._log_failed = True
+            raise
+
+    def _check_whole_log(self) -> None:
+        """Continue only if every entry can be read, in order and without a gap."""
+        last_index = self._replication.progress().last_log_index
+        index = 1
+        while index <= last_index:
+            entries = self._replication.entries_from(index, limit=_LOG_CHECK_BATCH)
+            if not entries:
+                raise StorageError(f"log entry {index} is missing")
+            for entry in entries:
+                if entry.log_index != index:
+                    raise StorageError(f"log entry {index} is missing")
+                index += 1
+        self._log_failed = False
+        logger.info("%s can read its whole log again", self._node_id)
 
     def _vote_response(self, *, granted: bool) -> cluster.RequestVoteResponse:
         # The gRPC adapter adds the logical clock when it sends the reply.
