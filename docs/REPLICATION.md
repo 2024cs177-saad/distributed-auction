@@ -46,7 +46,7 @@ Signatures omit `self`. `cluster` and `auction` are the generated protobuf modul
 | `term_at(index: int) -> int \| None` | Nonnegative index. Return zero at the sentinel, the stored term at a real entry, or `None` for an absent row. This point lookup is not a continuity check. |
 | `entries_from(index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]` | Positive start and limit. Return detached, ordered entries up to the limit, or empty beyond the tail; fail on a detected gap or invalid decoded entry. |
 | `append_local(entry: cluster.LogEntry) -> None` | Validate the entry and append at exactly the next index with a nondecreasing term. Return after durable commit; do not advance either watermark. |
-| `matches_prefix(index: int, term: int) -> bool` | Validate a predecessor pair. Return true on a matching term, false on ordinary absence or mismatch, and raise on detected corruption. Makes no reservation. |
+| `matches_prefix(index: int, term: int) -> bool` | Match the empty sentinel or a predecessor with the requested term and a contiguous index prefix. Return false on ordinary absence or mismatch; raise on detected corruption. Makes no reservation. |
 | `merge_entries(prev_index: int, prev_term: int, entries: Sequence[cluster.LogEntry]) -> MergeResult` | Validate the entire batch, then reconcile in one writer transaction. Return a negative match without writes for a valid mismatching predecessor; return a positive match only after commit. Never changes commitment or application. |
 | `advance_commit(through_index: int) -> None` | Accept a nonnegative, consensus-authorized target within the tail. Persist increases; valid lower or equal targets are no-ops. Does not apply entries. |
 | `apply_committed(through_index: int) -> None` | Accept a nonnegative target at or below durable commitment. Apply through that target in order, one transaction per entry; lower or equal targets are no-ops. Earlier commits survive a later failure. |
@@ -69,19 +69,21 @@ The snapshot here shows LKR 60,000 at applied index 2. The separately observable
 
 ## 5. Prefix matching
 
-`(0, 0)` matches the empty predecessor even on a nonempty log. Mixed-zero pairs, booleans, negative or non-integer counters, and values above `2**63 - 1` fail. A present index with the wrong term or an absent predecessor beyond the tail is an ordinary mismatch. On a missing positive row, the standalone check performs a bounded lookup: finding a later row exposes an interior gap rather than an absent suffix. Other detected storage errors propagate.
+`(0, 0)` matches the empty predecessor even on a nonempty log, without scanning any indexes. Mixed-zero pairs, booleans, negative or non-integer counters, and values above `2**63 - 1` fail. A present index with the wrong term or an absent predecessor beyond the tail returns false without certifying continuity. A missing positive predecessor with a later row raises `StorageError`.
 
-The standalone check can become stale immediately. Reconciliation rechecks the predecessor on its writer connection; there, a missing predecessor at or below the observed tail is an integrity failure.
+Finding the requested term at index N does not prove that rows 1 through N all exist. A matching positive predecessor also requires an indexed count over that range. Fewer than N rows raises `StorageError`. The range scan is linear in the number of visited rows after the index seek, including on matching heartbeats, but never decodes command payloads. It proves index continuity, not the validity of all historical terms, payloads or application records.
+
+The standalone check uses one read snapshot and can become stale immediately. Reconciliation repeats the check in its writer transaction. A gap beyond the requested range is not certified by either operation.
 
 ## 6. Atomic follower log reconciliation
 
-`merge_entries()` validates the prefix and the **entire** incoming batch before returning an ordinary mismatch. It reuses storage's structural checks through `_RaftLog._sequential_rows()`. Within the writer transaction, `_merge_scoped()` checks the prefix, reads just the overlap, skips exact matches, and checks all overlapping entries for content disagreements or committed conflicts before writing. It appends missing entries or atomically replaces the suffix from the first uncommitted term conflict. A heartbeat or short matching batch does not trim an extra local suffix.
+`merge_entries()` validates the predecessor counters and the **entire** incoming batch before returning an ordinary mismatch. It reuses storage's structural checks through `_RaftLog._sequential_rows()`. Within the writer transaction, `_merge_scoped()` checks predecessor continuity, reads just the overlap, skips exact matches, and checks all overlapping entries for gaps, content disagreements or committed conflicts before writing. It appends missing entries or atomically replaces the suffix from the first uncommitted term conflict. A heartbeat or short matching batch does not trim an extra local suffix.
 
 At the same index and term, duplicate equality compares the original logical clock, command kind, and complete inner protobuf value, including optional field presence and retained unknown inner fields. Unknown fields on the outer `LogEntry` are ignored because they are not persisted. This is not the same as auction request identity. Entries and batches must not be mutated by callers while the call is active. Returned messages are reconstructed from storage.
 
-A positive result reports `match_index = prev_index + len(entries)`, not the local tail. For an empty batch it reports the predecessor, including zero. A failed statement or COMMIT is not a successful merge; the result is returned after the outer scope exits successfully.
+A positive result reports `match_index = prev_index + len(entries)`, not the local tail. The checked predecessor range and the contiguous incoming positions matched or written together establish that prefix without a second count. For an empty batch it reports the predecessor, including zero. A detected gap is not repaired or converted to an ordinary mismatch. Detected corruption reaches consensus as `StorageError`; suspension and recovery remain consensus responsibilities. A failed statement or COMMIT is not a successful merge; the result is returned after the outer scope exits successfully.
 
-Examples use `index/term`; assume the auction opens at index 1 and the requested predecessor is `1/1).
+Examples use `index/term`; assume the auction opens at index 1 and the requested predecessor is `1/1`.
 
 | Local before | Incoming after predecessor | Durable result |
 | --- | --- | --- |
@@ -96,7 +98,8 @@ Examples use `index/term`; assume the auction opens at index 1 and the requested
 | Operation | SQLite boundary |
 | --- | --- |
 | Progress and auction/request/result reads | One read transaction per call; the auction and its watermark come from the same snapshot. |
-| Term lookup / entry batch / standalone prefix check | Term and batch reads each use one statement; a missed prefix may trigger a second lookup. Not an atomic read–modify–write sequence. |
+| Term lookup / entry batch | One statement per call; neither checks historical prefix continuity. |
+| Standalone prefix check | One read transaction for the predecessor and its continuity checks; it cannot authorize a later write. |
 | Local append / merge | A writer transaction per call; suffix deletion and replacement commit together. |
 | Commit advancement | A separate writer transaction with tail validation and monotonic update. |
 | Ordered application | One writer transaction per entry. Auction changes, request mapping, outcome, and applied watermark commit together where applicable. |

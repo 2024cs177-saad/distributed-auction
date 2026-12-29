@@ -43,10 +43,7 @@ def _merge_scoped(
 ) -> MergeResult:
     """Reconcile on the caller's writer transaction without committing it."""
     progress = log.progress()
-    stored_term = log.term_at(prev_index)
-    if stored_term is None and prev_index <= progress.last_log_index:
-        raise StorageError(f"Gap in persisted log at predecessor index {prev_index}")
-    if stored_term != prev_term:
+    if not log.matches_prefix(prev_index, prev_term):
         return MergeResult(False, None)
 
     match_index = prev_index + len(entries)
@@ -98,18 +95,12 @@ class SQLiteReplication:
         self._storage.append_local(entry)
 
     def matches_prefix(self, index: int, term: int) -> bool:
-        """Check the predecessor without reserving it for a later write.
+        """Check the predecessor and its index continuity in one read snapshot.
 
         Reconciliation must recheck the prefix inside its SQLite writer scope.
         """
         _validate_prefix(index, term)
-        persisted_term = self.term_at(index)
-        if persisted_term is not None:
-            return persisted_term == term
-        # The bounded lookup distinguishes an interior hole from a missing suffix.
-        # If an append raced the first lookup, use the newer observation.
-        entries = self.entries_from(index, limit=1)
-        return bool(entries) and entries[0].term == term
+        return self._storage._matches_prefix(index, term)
 
     def merge_entries(
         self, prev_index: int, prev_term: int, entries: Sequence[cluster.LogEntry]

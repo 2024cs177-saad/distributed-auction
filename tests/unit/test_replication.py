@@ -14,7 +14,7 @@ from src.contracts import (
     AuctionSnapshot, AuctionTransaction, LogProgress, MergeResult, RecordedRequest, StateMachine, StorageError,
 )
 from src.replication import SQLiteReplication
-from src.storage import SQLiteStorage
+from src.storage import SQLiteStorage, _RaftLog
 from tests.integration.storage_scenarios import AUCTION_ID, ScriptedMachine, accept_bid, accepted, bid, outcome
 
 _MAX_COUNTER = 2**63 - 1
@@ -383,6 +383,106 @@ def test_merge_propagates_persisted_gap(
         connection.execute("DELETE FROM raft_log WHERE log_index = 2")
     with pytest.raises(StorageError, match="Gap in persisted log"):
         replication.merge_entries(predecessor, 1, batch)
+
+
+@pytest.mark.parametrize(("tail", "gap", "predecessor", "batch", "committed"), [
+    (3, 2, 3, (), 0),                       # First heartbeat sees an existing predecessor.
+    (10, 3, 8, (), 8),                      # Missing row inside the committed prefix.
+    (4, 1, 3, (), 0),                       # Prefix must start at index 1.
+    (3, 2, 3, (noop(4),), 0),               # Would append.
+    (4, 2, 3, (noop(4, 2), noop(5, 2)), 0), # Would replace and extend.
+])
+def test_merge_rejects_gap_beneath_matching_predecessor(
+    replication: SQLiteReplication, path: Path, tail: int, gap: int, predecessor: int,
+    batch: tuple[cluster.LogEntry, ...], committed: int,
+) -> None:
+    replication.merge_entries(0, 0, tuple(noop(index) for index in range(1, tail + 1)))
+    replication.advance_commit(committed)
+    replication.apply_committed(committed)
+    query = "SELECT * FROM raft_log ORDER BY log_index"
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DELETE FROM raft_log WHERE log_index = ?", (gap,))
+        before = connection.execute(query).fetchall()
+
+    with pytest.raises(StorageError, match="Gap in persisted log"):
+        replication.merge_entries(predecessor, 1, batch)
+
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute(query).fetchall() == before
+    assert replication.progress() == LogProgress(tail, 1, committed, committed)
+    with pytest.raises(StorageError, match="Raft log.*contiguous"):
+        SQLiteStorage.open(path)
+
+
+def test_prefix_checks_only_requested_indexes_without_decoding_history(
+    replication: SQLiteReplication, path: Path,
+) -> None:
+    entries = tuple(noop(index) for index in range(1, 6))
+    replication.merge_entries(0, 0, entries)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("UPDATE raft_log SET command_payload = X'FF' WHERE log_index = 1")
+        connection.execute("DELETE FROM raft_log WHERE log_index = 4")
+
+    with pytest.raises(StorageError):
+        replication.entries_from(1, limit=1)
+    assert replication.matches_prefix(0, 0)
+    assert replication.matches_prefix(2, 1)
+    assert replication.merge_entries(0, 0, ()) == MergeResult(True, 0)
+    assert replication.merge_entries(2, 1, (entries[2],)) == MergeResult(True, 3)
+    assert not replication.matches_prefix(6, 1)
+    assert replication.merge_entries(6, 1, ()) == MergeResult(False, None)
+    with pytest.raises(StorageError, match="Gap in persisted log at index 4"):
+        replication.merge_entries(2, 1, entries[2:])
+    with pytest.raises(StorageError, match="Gap in persisted log"):
+        replication.matches_prefix(5, 1)
+    assert replication.progress() == LogProgress(5, 1, 0, 0)
+
+
+def test_standalone_prefix_check_uses_one_read_snapshot(
+    replication: SQLiteReplication, path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replication.merge_entries(0, 0, (noop(1), noop(2), noop(3)))
+    term_at = _RaftLog.term_at
+
+    def read_then_remove_earlier_index(log: _RaftLog, index: int) -> int | None:
+        term = term_at(log, index)
+        # WAL lets this writer commit while the reader holds its original snapshot.
+        with closing(sqlite3.connect(path, timeout=0)) as writer, writer:
+            assert writer.execute("DELETE FROM raft_log WHERE log_index = 2").rowcount == 1
+        return term
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_RaftLog, "term_at", read_then_remove_earlier_index)
+        assert replication.matches_prefix(3, 1)
+
+    with pytest.raises(StorageError, match="Gap in persisted log"):
+        replication.matches_prefix(3, 1)
+    with pytest.raises(StorageError, match="Gap in persisted log"):
+        replication.merge_entries(3, 1, ())
+
+
+def test_merge_checks_continuity_in_writer_view_and_rolls_back_on_failure(
+    replication: SQLiteReplication, storage: SQLiteStorage, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = (noop(1), noop(2), noop(3))
+    replication.merge_entries(0, 0, original)
+    assert replication.matches_prefix(3, 1)
+    write_transaction = storage.log_write_transaction
+
+    @contextmanager
+    def transaction_with_gap():
+        with write_transaction() as log:
+            # The uncommitted gap is visible only on the scoped writer connection.
+            log._connection.execute("DELETE FROM raft_log WHERE log_index = 2")
+            yield log
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "log_write_transaction", transaction_with_gap)
+        with pytest.raises(StorageError, match="Gap in persisted log"):
+            replication.merge_entries(3, 1, (noop(4),))
+
+    assert replication.entries_from(1, limit=4) == original
+    assert replication.progress() == LogProgress(3, 1, 0, 0)
 
 
 def test_failed_merge_commit_preserves_original_suffix(

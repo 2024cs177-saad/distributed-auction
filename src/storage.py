@@ -250,6 +250,26 @@ class _RaftLog:
             raise StorageError(f"Invalid persisted term at index {index}: {exc}") from exc
         return term
 
+    def matches_prefix(self, index: int, term: int) -> bool:
+        """Check the requested prefix on the caller's transaction snapshot."""
+        persisted_term = self.term_at(index)
+        if persisted_term is None and self._connection.execute(
+            "SELECT 1 FROM raft_log WHERE log_index > ? LIMIT 1", (index,)
+        ).fetchone() is not None:
+            raise StorageError(f"Gap in persisted log at index {index}")
+        if persisted_term != term:
+            return False
+        if index == 0:
+            return True
+
+        # A primary key allows at most one row for each integer in this range.
+        (count,) = self._connection.execute(
+            "SELECT COUNT(*) FROM raft_log WHERE log_index BETWEEN 1 AND ?", (index,)
+        ).fetchone()
+        if count != index:
+            raise StorageError(f"Gap in persisted log through index {index}: found {count} entries")
+        return True
+
     def entries_from(self, index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]:
         _validate_log_integer(index, "log index")
         _validate_log_integer(limit, "limit")
@@ -883,6 +903,11 @@ class SQLiteStorage:
     def term_at(self, index: int) -> int | None:
         with self._connection() as connection:
             return _RaftLog(connection).term_at(index)
+
+    def _matches_prefix(self, index: int, term: int) -> bool:
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN")
+            return _RaftLog(connection).matches_prefix(index, term)
 
     def entries_from(self, index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]:
         with self._connection() as connection:
