@@ -1,0 +1,29 @@
+
+{
+  "nodes": [
+    {
+      "id": "n1",
+      "host": "n1",
+      "port": 50051,
+      "database_path": "runtime/n1/auction.sqlite3"
+    },
+    {
+      "id": "n2",
+      "host": "n2",
+      "port": 50052,
+      "database_path": "runtime/n2/auction.sqlite3"
+    },
+    {
+      "id": "n3",
+      "host": "n3",
+      "port": 50053,
+      "database_path": "runtime/n3/auction.sqlite3"
+    }
+  ],
+  "heartbeat_interval_ms": 100,
+  "election_timeout_min_ms": 500,
+  "election_timeout_max_ms": 900,
+  "rpc_deadline_ms": 200,
+  "client_operation_timeout_ms": 3500,
+  "logging_level": "INFO"
+}

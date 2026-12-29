@@ -1,0 +1,36 @@
+
+services:
+  n1:
+    build: .
+    image: distributed-auction:dev
+    hostname: n1
+    command: ["python", "-m", "src.node", "--config", "configs/cluster-3.docker.json", "--node-id", "n1"]
+    ports:
+      - "127.0.0.1:50051:50051"
+    volumes:
+      - n1-data:/app/runtime/n1
+
+  n2:
+    build: .
+    image: distributed-auction:dev
+    hostname: n2
+    command: ["python", "-m", "src.node", "--config", "configs/cluster-3.docker.json", "--node-id", "n2"]
+    ports:
+      - "127.0.0.1:50052:50052"
+    volumes:
+      - n2-data:/app/runtime/n2
+
+  n3:
+    build: .
+    image: distributed-auction:dev
+    hostname: n3
+    command: ["python", "-m", "src.node", "--config", "configs/cluster-3.docker.json", "--node-id", "n3"]
+    ports:
+      - "127.0.0.1:50053:50053"
+    volumes:
+      - n3-data:/app/runtime/n3
+
+volumes:
+  n1-data:
+  n2-data:
+  n3-data:
