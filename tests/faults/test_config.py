@@ -78,3 +78,42 @@ def test_invalid_election_range():
 
     with pytest.raises(ValueError):
         validate_timeouts(config)
+def test_equivalent_database_paths():
+    from src.config import load_config, validate_nodes
+
+    config = load_config("configs/cluster-3.example.json")
+
+    config["nodes"][0]["database_path"] = "runtime/n1/auction.sqlite3"
+    config["nodes"][1]["database_path"] = "runtime/n1/../n1/auction.sqlite3"
+
+    with pytest.raises(ValueError, match="Duplicate database path"):
+        validate_nodes(config)
+
+def test_peer_endpoints():
+    config = load_node_config(
+        "configs/cluster-3.example.json", "n1"
+    )
+
+    assert config["peer_endpoints"] == {
+        "n2": ("127.0.0.1", 50052),
+        "n3": ("127.0.0.1", 50053)
+    }
+
+    assert "n1" not in config["peer_endpoints"]
+
+@pytest.mark.parametrize("field", [
+    "heartbeat_interval_ms",
+    "election_timeout_min_ms",
+    "election_timeout_max_ms",
+    "rpc_deadline_ms",
+    "client_operation_timeout_ms"
+])
+def test_missing_timeout_field(field):
+    from src.config import load_config, validate_timeouts
+
+    config = load_config("configs/cluster-3.example.json")
+
+    del config[field]
+
+    with pytest.raises(ValueError):
+        validate_timeouts(config)

@@ -1,6 +1,14 @@
 """Owner: Dishandanth.
 
 FailureMonitor implementation.
+
+Peer suspicion indicates missing direct contact
+within the configured suspicion timeout.
+It does not independently establish node failure.
+
+Suspected peers remain members of the cluster
+and continue to count towards the majority quorum.
+
 Consensus retains authority over term, role
 and timer-reset eligibility.
 """

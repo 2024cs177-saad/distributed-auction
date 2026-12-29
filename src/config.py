@@ -6,6 +6,7 @@ timeout settings; see docs/DEVELOPMENT.md.
 """
 
 import json
+from pathlib import Path
 
 
 def load_config(config_path):
@@ -16,12 +17,11 @@ def load_config(config_path):
 
 
 def validate_timeouts(config):
-    heartbeat = config["heartbeat_interval_ms"]
-    election_min = config["election_timeout_min_ms"]
-    election_max = config["election_timeout_max_ms"]
-    rpc_deadline = config["rpc_deadline_ms"]
-    client_timeout = config["client_operation_timeout_ms"]
-
+    heartbeat = config.get("heartbeat_interval_ms")
+    election_min = config.get("election_timeout_min_ms")
+    election_max = config.get("election_timeout_max_ms")
+    rpc_deadline = config.get("rpc_deadline_ms")
+    client_timeout = config.get("client_operation_timeout_ms")
     values = [
         heartbeat,
         election_min,
@@ -82,18 +82,27 @@ def validate_nodes(config):
         if (host, port) in addresses:
             raise ValueError("Duplicate node address")
 
-        if database_path in database_paths:
+        try:
+            resolved_path = Path(database_path).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError("Invalid database path") from exc
+
+        if resolved_path in database_paths:
             raise ValueError("Duplicate database path")
 
         node_ids.add(node_id)
         addresses.add((host, port))
-        database_paths.add(database_path)
+        database_paths.add(resolved_path)
+
+
 def select_node(config, node_id):
     for node in config["nodes"]:
         if node["id"] == node_id:
             return node
 
     raise ValueError(f"Unknown node ID: {node_id}")
+
+
 def get_peer_ids(config, node_id):
     select_node(config, node_id)
 
@@ -104,6 +113,8 @@ def get_peer_ids(config, node_id):
             peer_ids.append(node["id"])
 
     return tuple(peer_ids)
+
+
 def get_timeouts_seconds(config):
     validate_timeouts(config)
 
@@ -114,6 +125,20 @@ def get_timeouts_seconds(config):
         "rpc_deadline": config["rpc_deadline_ms"] / 1000,
         "client_timeout": config["client_operation_timeout_ms"] / 1000
     }
+
+def get_peer_endpoints(config, node_id):
+    select_node(config, node_id)
+
+    peer_endpoints = {}
+
+    for node in config["nodes"]:
+        if node["id"] != node_id:
+            peer_endpoints[node["id"]] = (
+                node["host"],
+                node["port"]
+            )
+
+    return peer_endpoints
 
 def load_node_config(config_path, node_id):
     config = load_config(config_path)
@@ -127,6 +152,7 @@ def load_node_config(config_path, node_id):
 
     current_node = select_node(config, node_id)
     peer_ids = get_peer_ids(config, node_id)
+    peer_endpoints = get_peer_endpoints(config, node_id)
 
     logging_level = config.get("logging_level", "INFO")
 
@@ -138,6 +164,7 @@ def load_node_config(config_path, node_id):
     return {
         "current_node": current_node,
         "peer_ids": peer_ids,
+        "peer_endpoints": peer_endpoints,
         "timeouts": timeouts,
         "logging_level": logging_level
     }
