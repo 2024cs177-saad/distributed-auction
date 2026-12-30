@@ -66,6 +66,35 @@ def test_new_node_is_a_follower_with_no_leader() -> None:
     )
 
 
+def new_node(node_id="n1", peer_ids=("n2", "n3"), **settings) -> RaftConsensus:
+    return RaftConsensus(
+        node_id, peer_ids, hard_state_store=FakeHardStateStore(),
+        replication=FakeReplication(), clock=FakeLogicalClock(),
+        monitor=FakeFailureMonitor(), transport=FakePeerTransport("n1", FakeNetwork()),
+        **settings,
+    )
+
+
+@pytest.mark.parametrize(
+    ("node_id", "peer_ids"),
+    [("", ["n2"]), ("n1", ["n2", ""]), ("n1", ["n1", "n2"]), ("n1", ["n2", "n2"])],
+)
+def test_node_ids_must_be_nonempty_and_unique(node_id, peer_ids) -> None:
+    with pytest.raises(ValueError, match="nonempty and unique"):
+        new_node(node_id, peer_ids)
+
+
+@pytest.mark.parametrize("name", ["heartbeat_interval", "rpc_deadline"])
+@pytest.mark.parametrize("seconds", [0, -0.1, float("nan"), float("inf"), float("-inf")])
+def test_times_must_be_positive_and_finite(name, seconds) -> None:
+    with pytest.raises(ValueError, match="positive and finite"):
+        new_node(**{name: seconds})
+
+
+def test_whole_seconds_are_valid_times() -> None:
+    new_node(heartbeat_interval=1, rpc_deadline=2)
+
+
 def test_status_reports_term_vote_log_and_suspicion() -> None:
     voter = Voter(1, 2)
     voter.log.advance_commit(1)

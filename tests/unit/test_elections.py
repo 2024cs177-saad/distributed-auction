@@ -1,5 +1,6 @@
 """Elections: a majority picks one leader, and never two in the same term."""
 
+from functools import partial
 import threading
 import time
 
@@ -17,6 +18,7 @@ from tests.unit.fakes import (
     FakePeerTransport,
     FakeReplication,
 )
+from tests.unit.observers import BackgroundCalls, LeadershipRecord, RecordedLog
 
 FOLLOWER = auction.NODE_ROLE_FOLLOWER
 CANDIDATE = auction.NODE_ROLE_CANDIDATE
@@ -111,6 +113,16 @@ def test_vote_request_is_not_sent_after_the_election_is_over(make_cluster) -> No
     assert nodes.term("n3") == 0  # n3 never heard about term 1.
 
 
+def test_vote_request_is_not_sent_after_a_restart(make_cluster) -> None:
+    nodes = make_cluster()
+    nodes.hold_calls = True
+    nodes.time_out("n1")
+    nodes.restart("n1")
+    nodes.release_calls()  # Otherwise the old n1 would win and write to the new n1's log.
+    assert nodes.term("n2") == nodes.term("n3") == 0
+    assert nodes.logs["n1"].progress().last_log_index == 0
+
+
 def test_repeated_yes_from_one_node_counts_once(make_cluster) -> None:
     nodes = make_cluster(5)
     for down in ("n3", "n4", "n5"):
@@ -180,6 +192,7 @@ def test_election_does_not_start_if_the_term_cannot_be_saved(make_cluster) -> No
 
 
 def test_slow_peers_do_not_block_the_timer() -> None:
+    other_threads = set(threading.enumerate())
     release = threading.Event()
 
     class StuckTransport:
@@ -202,9 +215,11 @@ def test_slow_peers_do_not_block_the_timer() -> None:
         assert node.status().role == CANDIDATE
     finally:
         release.set()
-    deadline = time.monotonic() + 5
-    while node.status().role != LEADER and time.monotonic() < deadline:
-        time.sleep(0.005)
+    # This node uses its own threads, and the votes start more of them for heartbeats.
+    while started := set(threading.enumerate()) - other_threads:
+        for thread in started:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
     assert node.status().role == LEADER
 
 
@@ -212,33 +227,29 @@ def test_never_two_leaders_in_one_term_with_real_threads() -> None:
     network = FakeNetwork()
     node_ids = ["n1", "n2", "n3"]
     monitors = {node_id: FakeFailureMonitor() for node_id in node_ids}
-    logs = {node_id: FakeReplication() for node_id in node_ids}
+    leadership = LeadershipRecord()
+    calls = BackgroundCalls()
     nodes = {}
     for node_id in node_ids:
         nodes[node_id] = RaftConsensus(
             node_id, [peer for peer in node_ids if peer != node_id],
-            hard_state_store=FakeHardStateStore(), replication=logs[node_id],
+            hard_state_store=FakeHardStateStore(), replication=RecordedLog(node_id, leadership),
             clock=FakeLogicalClock(), monitor=monitors[node_id],
             transport=FakePeerTransport(node_id, network), rpc_deadline=5.0,
+            run_in_background=calls.run,
         )
         network.add_node(node_id, nodes[node_id])
 
-    def compete(node_id: str) -> None:
-        for _ in range(30):
-            monitors[node_id].expire()
-            nodes[node_id].on_timer(time.monotonic())
-            time.sleep(0.001)
+    def compete(node_id: str, start: threading.Barrier) -> None:
+        monitors[node_id].expire()
+        start.wait(timeout=5)
+        nodes[node_id].on_timer(time.monotonic())
 
-    threads = [threading.Thread(target=compete, args=(node_id,)) for node_id in node_ids]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=20)
-        assert not thread.is_alive()
-
-    # Every leader writes one no-op in its own term, so the logs show who won.
-    winning_terms = [
-        entry.term for log in logs.values() for entry in log.entries_from(1, limit=1000)
-    ]
-    assert winning_terms
-    assert len(winning_terms) == len(set(winning_terms))
+    for turn in range(60):
+        # Two nodes start together, so the vote of the third one decides who wins.
+        start = threading.Barrier(2)
+        for node_id in node_ids:
+            if node_id != node_ids[turn % 3]:
+                calls.run(partial(compete, node_id, start))
+        calls.wait()  # Also waits for the votes and heartbeats that follow.
+    leadership.check_one_leader_per_term()

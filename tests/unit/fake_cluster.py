@@ -1,6 +1,7 @@
 """A cluster of real consensus objects connected by the fakes. For tests only."""
 
 from collections.abc import Callable
+from functools import partial
 
 from proto import auction_pb2 as auction
 from src.contracts import LogicalClock, PeerTransport
@@ -35,11 +36,13 @@ class FakeCluster:
         self.monitors: dict[str, FakeFailureMonitor] = {}
         self.transports: dict[str, PeerTransport] = {}
         self.nodes: dict[str, RaftConsensus] = {}
+        self._restarts = dict.fromkeys(self.node_ids, 0)
         for node_id in self.node_ids:
             self.restart(node_id)
 
     def restart(self, node_id: str) -> None:
         """Lose everything in memory; keep only the saved state and the log."""
+        self._restarts[node_id] += 1
         self.monitors[node_id] = FakeFailureMonitor()
         self.transports[node_id] = self.make_transport(node_id)
         self.nodes[node_id] = RaftConsensus(
@@ -52,7 +55,7 @@ class FakeCluster:
             transport=self.transports[node_id],
             rpc_deadline=self.rpc_deadline,
             now=lambda: self.time,
-            run_in_background=self._run,
+            run_in_background=partial(self._run, node_id, self._restarts[node_id]),
         )
         self.network.add_node(node_id, self.nodes[node_id])
 
@@ -62,11 +65,16 @@ class FakeCluster:
     def make_transport(self, node_id: str) -> PeerTransport:
         return FakePeerTransport(node_id, self.network)
 
-    def _run(self, call: Callable[[], None]) -> None:
+    def _run(self, node_id: str, restart: int, call: Callable[[], None]) -> None:
+        def run_unless_restarted() -> None:
+            # A call that was not sent before a crash is lost with the old process.
+            if self._restarts[node_id] == restart:
+                call()
+
         if self.hold_calls:
-            self.held_calls.append(call)
+            self.held_calls.append(run_unless_restarted)
         else:
-            call()
+            run_unless_restarted()
 
     def release_calls(self) -> None:
         """Deliver the held calls now; new calls run immediately again."""

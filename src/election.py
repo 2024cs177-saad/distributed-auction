@@ -63,10 +63,12 @@ class RaftConsensus:
         now: Callable[[], float] = time.monotonic,
         run_in_background: Callable[[Task], None] = _start_thread,
     ) -> None:
-        if not node_id or node_id in peer_ids or len(set(peer_ids)) != len(peer_ids):
+        node_ids = [node_id, *peer_ids]
+        if not all(node_ids) or len(set(node_ids)) != len(node_ids):
             raise ValueError("node and peer IDs must be nonempty and unique")
-        if heartbeat_interval <= 0 or rpc_deadline <= 0:
-            raise ValueError("heartbeat_interval and rpc_deadline must be positive")
+        for seconds in (heartbeat_interval, rpc_deadline):
+            if not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError("heartbeat_interval and rpc_deadline must be positive and finite")
         self._node_id = node_id
         self._peer_ids = tuple(peer_ids)
         # Counts every configured node, including ones that are down.
