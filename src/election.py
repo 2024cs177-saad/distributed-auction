@@ -6,6 +6,7 @@ log and committing work so far; the leader does not accept client proposals yet.
 
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 import logging
 import math
@@ -40,7 +41,23 @@ _MAX_BATCH_BYTES = 1_000_000
 # Seconds to wait before trying again to apply an entry that could not be applied.
 _APPLY_RETRY_DELAY = 1.0
 
+# With more unapplied entries than this, new ones must wait. Applying is slow, and saving
+# many entries at the same time would delay heartbeats until the leader is replaced.
+_MAX_UNAPPLIED_ENTRIES = 40
+
+# Far more than a real command needs. One that never fits in a message would block the log.
+_MAX_COMMAND_BYTES = 64_000
+
 Task = Callable[[], None]
+
+
+@dataclass(eq=False, slots=True)
+class _Proposal:
+    """An entry that waits to be added to the leader's log."""
+
+    entry: cluster.LogEntry  # Its index, term and clock are set when it is added.
+    deadline: float
+    code: auction.ResultCode.ValueType | None = None  # None while it waits.
 
 
 def _start_thread(task: Task) -> None:
@@ -110,6 +127,13 @@ class RaftConsensus:
         # The one worker that may send to each follower. Losing leadership clears it.
         self._senders: dict[str, object] = {}
         self._next_heartbeat: dict[str, float] = {}
+        # New entries wait here, so that one disk save can add all of them. The queue has
+        # its own lock, so entries can join while the node lock is held for a save.
+        self._proposals: list[_Proposal] = []
+        self._proposals_lock = threading.Lock()
+        # Wakes waiting callers after entries were added or applied, or leadership ended.
+        self._changed = threading.Condition(self._lock)
+        self._groups_added = 0  # Tells a sender that entries came after it read the log.
         self._applying = False  # Only one worker may apply entries at a time.
         self._next_apply = -math.inf
         self._monitor.reset_election_deadline(self._now())
@@ -148,11 +172,7 @@ class RaftConsensus:
                 request = self._start_election(now)
             else:
                 return
-        for peer_id, sender in senders.items():
-            self._start_or_undo(
-                partial(self._send_entries, peer_id, sender),
-                undo=partial(self._release_sender, peer_id, sender),
-            )
+        self._start_senders(senders)
         if request is not None:
             for peer_id in self._peer_ids:
                 self._start_or_undo(partial(self._ask_for_vote, peer_id, request))
@@ -289,6 +309,47 @@ class RaftConsensus:
         if request.last_log_term > request.term:
             raise ValueError("last_log_term cannot be newer than the candidate's term")
 
+    def _propose(
+        self, entry: cluster.LogEntry, *, deadline: float
+    ) -> auction.ResultCode.ValueType:
+        """Add an entry to the leader's log and start sending it. Call without the lock.
+
+        Give an entry with only a command. OK means that it is saved here, with its index
+        and term filled in, but not that it is committed. NOT_LEADER and NO_QUORUM mean
+        that it was not added. RETRY means that saving failed, so it may be in the log.
+        """
+        self._validate_proposal(entry)
+        proposal = _Proposal(entry, deadline)
+        with self._proposals_lock:
+            self._proposals.append(proposal)
+        while True:
+            with self._lock:
+                senders = self._add_or_wait(proposal)
+            # Entries of other callers may have been added, even if this one still waits.
+            self._start_senders(senders)
+            if proposal.code is not None:
+                return proposal.code
+
+    def _validate_proposal(self, entry: cluster.LogEntry) -> None:
+        """One bad entry would fail the whole group, or could never be applied."""
+        command = entry.WhichOneof("command")
+        if command is None:
+            raise ValueError("the entry has no command")
+        if command == "no_op":
+            if entry.no_op.ByteSize() > 0:
+                raise ValueError("a no-op must be empty")
+        elif not getattr(entry, command).request_id.strip():
+            raise ValueError("the command has no request ID")
+        if entry.ByteSize() > _MAX_COMMAND_BYTES:
+            raise ValueError(f"the command is larger than {_MAX_COMMAND_BYTES} bytes")
+
+    def _start_senders(self, senders: dict[str, object]) -> None:
+        for peer_id, sender in senders.items():
+            self._start_or_undo(
+                partial(self._send_entries, peer_id, sender),
+                undo=partial(self._release_sender, peer_id, sender),
+            )
+
     def _ask_for_vote(self, peer_id: str, request: cluster.RequestVoteRequest) -> None:
         """Runs in the background, so problems are logged instead of raised."""
         if not self._is_still(auction.NODE_ROLE_CANDIDATE, request.term):
@@ -353,30 +414,50 @@ class RaftConsensus:
     def _next_append(
         self, peer_id: str, sender: object, *, heartbeat: bool
     ) -> cluster.AppendEntriesRequest | None:
-        """Build the next message just before sending it, or return None to stop."""
-        with self._lock:
-            if self._senders.get(peer_id) is not sender:
-                return None  # Not the leader any more, or leader again in a later term.
-            with self._log_errors_stop_node():
-                progress = self._replication.progress()
+        """Build the next message just before sending it, or return None to stop.
+
+        The disk is read without the lock, because slow reads would delay the timer loop
+        and with it the heartbeats. That is safe: the log only grows while this node
+        leads, and if it stopped leading meanwhile, the check after reading notices it.
+        """
+        while True:
+            with self._lock:
+                if self._senders.get(peer_id) is not sender:
+                    return None  # Not the leader any more, or leader again in a later term.
+                term, groups_added = self._term, self._groups_added
                 next_index = self._next_index[peer_id]
                 searching = peer_id in self._searching
-                if not heartbeat and not searching and next_index > progress.last_log_index:
+            try:
+                progress = self._replication.progress()
+                nothing_new = not searching and next_index > progress.last_log_index
+                if heartbeat or not nothing_new:
+                    prev_term = self._replication.term_at(next_index - 1)
+                    if prev_term is None:
+                        raise StorageError(f"log entry {next_index - 1} is missing")
+                    entries = () if searching else self._batch_from(next_index)
+            except StorageError as error:
+                with self._lock:
+                    if self._senders.get(peer_id) is not sender:
+                        return None  # A new leader may have replaced these entries.
+                    self._stop_after_log_error(error)
+                raise
+            with self._lock:
+                if self._senders.get(peer_id) is not sender:
+                    return None
+                if heartbeat or not nothing_new:
+                    break
+                if self._groups_added == groups_added:
                     # Release under the same lock, so a new entry cannot be overlooked.
                     self._release_sender(peer_id, sender)
                     return None
-                prev_term = self._replication.term_at(next_index - 1)
-                if prev_term is None:
-                    raise StorageError(f"log entry {next_index - 1} is missing")
-                entries = () if searching else self._batch_from(next_index)
-            return cluster.AppendEntriesRequest(
-                term=self._term,
-                leader_id=self._node_id,
-                prev_log_index=next_index - 1,
-                prev_log_term=prev_term,
-                entries=entries,
-                leader_commit=progress.commit_index,
-            )
+        return cluster.AppendEntriesRequest(
+            term=term,
+            leader_id=self._node_id,
+            prev_log_index=next_index - 1,
+            prev_log_term=prev_term,
+            entries=entries,
+            leader_commit=progress.commit_index,
+        )
 
     def _handle_append_response(
         self,
@@ -437,9 +518,14 @@ class RaftConsensus:
         The leader checks this after every reply, not only after a commit. Entries can
         still wait from before its election, for example when applying failed then.
         """
+        # Read without the lock. A commit after this read is followed by its own call.
+        try:
+            progress = self._replication.progress()
+        except StorageError as error:
+            with self._lock:
+                self._stop_after_log_error(error)
+            raise
         with self._lock:
-            with self._log_errors_stop_node():
-                progress = self._replication.progress()
             start_worker = (
                 progress.commit_index > progress.last_applied and self._reserve_applying()
             )
@@ -455,6 +541,7 @@ class RaftConsensus:
         try:
             while True:
                 with self._lock:
+                    self._changed.notify_all()  # The last round made room for new entries.
                     progress = self._replication.progress()
                     if progress.last_applied >= progress.commit_index:
                         # Still under the lock, so a new commit cannot be overlooked.
@@ -527,12 +614,87 @@ class RaftConsensus:
             own.last_log_index,
         )
 
-    def _reserve_senders(self, now: float) -> dict[str, object]:
+    def _add_or_wait(self, proposal: _Proposal) -> dict[str, object]:
+        """Add all waiting entries, or wait for a change. Returns the senders to start.
+
+        Only the caller whose entry is first in the queue adds entries, for everyone. The
+        others wait until it has done that, or until their own entry is the first one.
+        """
+        if proposal.code is not None:
+            return {}  # Another caller added it.
+        now = self._now()
+        if self._role != auction.NODE_ROLE_LEADER:
+            self._give_up(proposal, auction.RESULT_CODE_NOT_LEADER)
+            return {}
+        if now >= proposal.deadline:
+            self._give_up(proposal, auction.RESULT_CODE_NO_QUORUM)
+            return {}
+        with self._proposals_lock:
+            is_first = self._proposals[0] is proposal
+        if is_first and self._add_proposals(now):
+            return self._reserve_senders(now, all_followers=True)
+        # Adding may have ended leadership, and then nothing would wake this caller again.
+        if proposal.code is None and self._role == auction.NODE_ROLE_LEADER:
+            self._changed.wait(proposal.deadline - now)  # Releases the lock meanwhile.
+        return {}
+
+    def _give_up(self, proposal: _Proposal, code: auction.ResultCode.ValueType) -> None:
+        proposal.code = code
+        with self._proposals_lock:
+            self._proposals.remove(proposal)
+        self._changed.notify_all()  # Another entry may be the first one now.
+
+    def _add_proposals(self, now: float) -> bool:
+        """Save as many waiting entries as there is room for. False if none was saved."""
+        group: list[_Proposal] = []
+        code = auction.RESULT_CODE_RETRY
+        try:
+            with self._log_errors_stop_node():
+                progress = self._replication.progress()
+                unapplied = progress.last_log_index - progress.last_applied
+                group = self._take_proposals(_MAX_UNAPPLIED_ENTRIES - unapplied, now)
+                if not group:
+                    return False
+                for index, proposal in enumerate(group, start=progress.last_log_index + 1):
+                    proposal.entry.log_index = index
+                    proposal.entry.term = self._term
+                    proposal.entry.logical_clock = self._clock.tick()
+                merged = self._replication.merge_entries(
+                    progress.last_log_index,
+                    progress.last_log_term,
+                    [proposal.entry for proposal in group],
+                )
+                if not merged.matched:
+                    raise StorageError("the log changed while entries were added")
+            self._groups_added += 1
+            code = auction.RESULT_CODE_OK
+        except StorageError:
+            pass  # The node has stopped leading, and the error is already in its log.
+        finally:
+            # Also after an unexpected error, so that nobody waits for a lost entry.
+            for proposal in group:
+                proposal.code = code
+            self._changed.notify_all()
+        return code == auction.RESULT_CODE_OK
+
+    def _take_proposals(self, room: int, now: float) -> list[_Proposal]:
+        """Take the oldest entries, but leave expired ones for their callers to remove."""
+        with self._proposals_lock:
+            valid = [proposal for proposal in self._proposals if now < proposal.deadline]
+            group = valid[: max(0, room)]
+            taken = set(map(id, group))
+            self._proposals = [p for p in self._proposals if id(p) not in taken]
+        return group
+
+    def _reserve_senders(
+        self, now: float, *, all_followers: bool = False
+    ) -> dict[str, object]:
         """Followers that are due for a message and are not being sent one already."""
         senders = {
             peer_id: object()
             for peer_id in self._peer_ids
-            if peer_id not in self._senders and now >= self._next_heartbeat[peer_id]
+            if peer_id not in self._senders
+            and (all_followers or now >= self._next_heartbeat[peer_id])
         }
         self._senders.update(senders)
         self._next_heartbeat.update(dict.fromkeys(senders, now + self._heartbeat_interval))
@@ -588,6 +750,7 @@ class RaftConsensus:
         self._leader_id = None
         self._votes = set()
         self._senders = {}  # Workers that still run must stop sending.
+        self._changed.notify_all()  # Callers that wait must not wait for this node.
 
     def _save_hard_state(self, term: int, voted_for: str | None) -> None:
         """Save to disk first, so memory never claims something a restart would lose."""

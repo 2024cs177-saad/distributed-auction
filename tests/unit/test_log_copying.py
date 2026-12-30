@@ -1,5 +1,6 @@
 """The leader copies its log: every follower separately, one message at a time."""
 
+import sys
 import threading
 
 import pytest
@@ -381,3 +382,85 @@ def test_transport_errors_are_not_mistaken_for_a_different_log() -> None:
         nodes.heartbeat("n1")
     assert nodes.nodes["n1"]._next_index == {"n2": 2, "n3": 2}
     assert nodes.nodes["n1"]._searching == {}
+
+
+def test_slow_disk_reads_of_a_sender_do_not_block_the_timer() -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    leader, log = nodes.nodes["n1"], nodes.logs["n1"]
+    reading, go_on = threading.Event(), threading.Event()
+    term_at = log.term_at
+
+    def slow_term_at(index):
+        if threading.current_thread() is sender:
+            reading.set()
+            assert go_on.wait(5)
+        return term_at(index)
+
+    log.term_at = slow_term_at
+    nodes.hold_calls = True
+    nodes.heartbeat("n1")
+    sender = threading.Thread(target=nodes.held_calls.pop())
+    sender.start()
+    assert reading.wait(5)
+    timer = threading.Thread(target=leader.on_timer, args=(nodes.time,))
+    timer.start()
+    timer.join(5)
+    blocked = timer.is_alive()
+    go_on.set()
+    sender.join(5)
+    assert not blocked
+
+
+def test_entry_that_arrives_after_the_last_read_is_not_overlooked() -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    leader, log = nodes.nodes["n1"], nodes.logs["n1"]
+    entry = cluster.LogEntry(bid=auction.BidRequest(request_id="late"))
+    progress = log.progress
+
+    def progress_then_new_entry():
+        result = progress()
+        caller = sys._getframe(1)
+        # The heartbeat was answered, and the sender looks for more entries.
+        if caller.f_code.co_name == "_next_append" and not caller.f_locals["heartbeat"]:
+            log.progress = progress
+            leader._propose(entry, deadline=nodes.time + 1)
+        return result
+
+    log.progress = progress_then_new_entry
+    nodes.heartbeat("n1")
+    assert log.progress == progress
+    for node_id in ("n2", "n3"):
+        assert whole_log(nodes, node_id)[-1] == entry  # Without another heartbeat.
+
+
+@pytest.mark.parametrize("next_index", [2, 6])
+def test_leader_that_is_replaced_during_a_read_sends_nothing(next_index) -> None:
+    """Its log may be shorter now, which must not look like a damaged log either."""
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    nodes.heartbeat("n1")
+    nodes.network.isolate("n1")
+    add_entries(nodes.logs["n1"], 5)
+    nodes.time_out("n2")
+    nodes.network.heal()
+    leader, log = nodes.nodes["n1"], nodes.logs["n1"]
+    leader._next_index = {"n2": next_index, "n3": next_index}
+    requests = [record_requests(nodes, "n1", to=peer_id) for peer_id in ("n2", "n3")]
+    progress = log.progress
+
+    def progress_then_replaced():
+        result = progress()
+        if sys._getframe(1).f_code.co_name == "_next_append":
+            log.progress = progress
+            nodes.heartbeat("n2")  # Replaces the five entries of n1.
+        return result
+
+    log.progress = progress_then_replaced
+    nodes.heartbeat("n1")
+    assert log.progress == progress
+    assert requests == [[], []]
+    assert nodes.leaders() == ["n2"]
+    assert whole_log(nodes, "n1") == whole_log(nodes, "n2")
+    assert not leader._log_failed

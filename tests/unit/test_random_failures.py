@@ -11,6 +11,7 @@ import pytest
 from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
 from src.contracts import StorageError, TransportError
+from src.election import _MAX_UNAPPLIED_ENTRIES
 from tests.unit.fake_cluster import FakeCluster
 from tests.unit.fakes import FakeHardStateStore, FakePeerTransport
 from tests.unit.observers import LeadershipRecord, RecordedLog
@@ -153,15 +154,12 @@ class RandomCluster(FakeCluster):
     def add_bid(self, _: str) -> None:
         """Every leader accepts a bid, also one that was already replaced."""
         for node_id in self.leaders():
-            log, node = self.logs[node_id], self.nodes[node_id]
-            index = log.progress().last_log_index + 1
+            progress = self.logs[node_id].progress()
+            if progress.last_log_index - progress.last_applied >= _MAX_UNAPPLIED_ENTRIES:
+                continue  # It would wait for room, but this test has only one thread.
             bid = auction.BidRequest(request_id=f"{node_id}-{self.time}")
-            entry = cluster.LogEntry(log_index=index, term=self.term(node_id), bid=bid)
-            try:
-                with node._log_errors_stop_node():
-                    log.append_local(entry)
-            except StorageError:
-                pass
+            entry = cluster.LogEntry(bid=bid)
+            self.nodes[node_id]._propose(entry, deadline=self.time + 1)
 
     def break_link(self, node_id: str) -> None:
         self.network.block(node_id, self.random.choice(self.node_ids))
