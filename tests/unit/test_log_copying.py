@@ -133,7 +133,9 @@ def test_lost_message_changes_nothing_and_is_sent_again(make_cluster, lost) -> N
     for _ in range(3):
         nodes.heartbeat("n1")
         assert (leader._match_index["n2"], leader._next_index["n2"]) == (1, 2)
-    assert requests == [requests[0]] * 3  # Asked again, but only once per interval.
+    # The same entries again, but only once per interval.
+    assert [(r.prev_log_index, len(r.entries)) for r in requests] == [(1, 2)] * 3
+    assert requests[0].entries == requests[1].entries == requests[2].entries
     nodes.network.heal()
     nodes.heartbeat("n1")
     assert (leader._match_index["n2"], leader._next_index["n2"]) == (3, 4)

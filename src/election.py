@@ -1,8 +1,7 @@
 """Owner: Zayyan.
 
-Raft-style consensus for one node. Voting, elections, heartbeats and copying
-the log to followers work so far; the leader does not commit entries or accept
-client proposals yet.
+Raft-style consensus for one node. Voting, elections, heartbeats, copying the
+log and committing work so far; the leader does not accept client proposals yet.
 """
 
 from collections.abc import Callable, Iterator, Sequence
@@ -341,6 +340,7 @@ class RaftConsensus:
                     peer_id, request, deadline=self._now() + self._rpc_deadline
                 )
                 self._handle_append_response(peer_id, sender, request, response)
+                self._start_applying()
                 request = self._next_append(peer_id, sender, heartbeat=False)
         except TransportError as error:
             # The follower may or may not have saved the entries, so assume nothing.
@@ -397,9 +397,11 @@ class RaftConsensus:
             if response.success:
                 # Only what this request carried is confirmed, not the follower's whole log.
                 confirmed = request.prev_log_index + len(request.entries)
-                self._match_index[peer_id] = max(self._match_index[peer_id], confirmed)
-                self._next_index[peer_id] = self._match_index[peer_id] + 1
                 self._searching.pop(peer_id, None)
+                if confirmed > self._match_index[peer_id]:
+                    self._match_index[peer_id] = confirmed
+                    self._commit_majority()
+                self._next_index[peer_id] = self._match_index[peer_id] + 1
             elif request.prev_log_index > self._match_index[peer_id]:
                 # The logs differ here, so ask about an earlier entry. Doubling the step
                 # finds a match quickly in a long log. Going back too far is harmless,
@@ -428,6 +430,21 @@ class RaftConsensus:
             logger.exception("%s could not start a background task", self._node_id)
             if undo is not None:
                 undo()
+
+    def _start_applying(self) -> None:
+        """Start the worker if committed entries are waiting. Call without the lock.
+
+        The leader checks this after every reply, not only after a commit. Entries can
+        still wait from before its election, for example when applying failed then.
+        """
+        with self._lock:
+            with self._log_errors_stop_node():
+                progress = self._replication.progress()
+            start_worker = (
+                progress.commit_index > progress.last_applied and self._reserve_applying()
+            )
+        if start_worker:
+            self._start_or_undo(self._apply_committed_entries, undo=self._release_applying)
 
     def _apply_committed_entries(self) -> None:
         """Runs in the background until every committed entry is applied.
@@ -529,6 +546,26 @@ class RaftConsensus:
                 break
             batch.append(entry)
         return batch
+
+    def _commit_majority(self) -> None:
+        """Commit the last entry that a majority has saved, if it is from this term.
+
+        A later leader can still replace an older entry, even one that a majority has.
+        Such an entry is committed together with the first one of this term after it.
+        """
+        with self._log_errors_stop_node():
+            progress = self._replication.progress()
+            # The leader's own copy counts too. Nodes that are down count as zero.
+            saved = sorted([progress.last_log_index, *self._match_index.values()], reverse=True)
+            index = saved[self._majority - 1]
+            if index <= progress.commit_index:
+                return
+            term = self._replication.term_at(index)
+            if term is None:
+                raise StorageError(f"log entry {index} is missing")
+            if term == self._term:
+                self._replication.advance_commit(index)
+                logger.debug("%s committed entry %d in term %d", self._node_id, index, term)
 
     def _reserve_applying(self) -> bool:
         """True if the caller must start the worker once it has released the lock."""

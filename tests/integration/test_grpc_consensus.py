@@ -102,6 +102,17 @@ class LiveCluster:
                 problems.append(f"{node_id}: {error}")
         assert not problems, problems
 
+    def wait_for_equal_logs(self, limit: float = 10.0) -> None:
+        """Wait until every node has the same log and has applied all of it."""
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            logs = [log.entries_from(1, limit=10_000) for log in self.logs.values()]
+            applied = [log.progress().last_applied for log in self.logs.values()]
+            if logs[0] and logs.count(logs[0]) == len(logs) and set(applied) == {len(logs[0])}:
+                return
+            time.sleep(0.01)
+        raise AssertionError(f"logs differ: {[len(log) for log in logs]}, applied: {applied}")
+
     def wait_for_agreement(self, limit: float = 10.0) -> tuple[str, int]:
         """Wait until all running nodes follow one leader; return it with its term."""
         end = time.monotonic() + limit
@@ -135,6 +146,7 @@ def test_leader_stays_and_is_replaced_after_a_crash(live) -> None:
     live.start(leader)  # Same address, same saved state.
     _, final_term = live.wait_for_agreement()
     assert final_term >= new_term
+    live.wait_for_equal_logs()
     live.leadership.check_one_leader_per_term()
 
 
