@@ -133,6 +133,11 @@ class RaftConsensus:
         self._unsaved_term: int | None = None  # A term that could not be saved.
         self._log_failed = False  # The log gave an error and was not checked since.
         self._votes: set[str] = set()  # Who voted for this node in this term.
+        # Leader only, set when it takes over. Nobody else changes its log while it leads,
+        # so it need not read these from the disk while it holds the lock.
+        self._first_index = 0  # Its first own entry. All entries from here have its term.
+        self._last_index = 0
+        self._commit_index = 0
         # Leader only: the next entry to send, and the last entry known to be copied.
         self._next_index: dict[str, int] = {}
         self._match_index: dict[str, int] = {}
@@ -148,7 +153,6 @@ class RaftConsensus:
         self._proposals_lock = threading.Lock()
         # Wakes waiting callers after entries were added or applied, or leadership ended.
         self._changed = threading.Condition(self._lock)
-        self._groups_added = 0  # Tells a sender that entries came after it read the log.
         # The last entry known to be applied, so that waiting callers need no disk read.
         self._applied_index = 0
         self._applying = False  # Only one worker may apply entries at a time.
@@ -525,43 +529,40 @@ class RaftConsensus:
         and with it the heartbeats. That is safe: the log only grows while this node
         leads, and if it stopped leading meanwhile, the check after reading notices it.
         """
-        while True:
+        with self._lock:
+            if self._senders.get(peer_id) is not sender:
+                return None  # Not the leader any more, or leader again in a later term.
+            term, commit_index = self._term, self._commit_index
+            next_index = self._next_index[peer_id]
+            searching = peer_id in self._searching
+            has_entries = not searching and next_index <= self._last_index
+            if not (heartbeat or searching or has_entries):
+                # Release under the same lock, so a new entry cannot be overlooked.
+                self._release_sender(peer_id, sender)
+                return None
+        try:
+            prev_term = self._replication.term_at(next_index - 1)
+            if prev_term is None:
+                raise StorageError(f"log entry {next_index - 1} is missing")
+            entries = self._batch_from(next_index) if has_entries else []
+            if has_entries and not entries:
+                raise StorageError(f"log entry {next_index} is missing")
+        except StorageError as error:
             with self._lock:
                 if self._senders.get(peer_id) is not sender:
-                    return None  # Not the leader any more, or leader again in a later term.
-                term, groups_added = self._term, self._groups_added
-                next_index = self._next_index[peer_id]
-                searching = peer_id in self._searching
-            try:
-                progress = self._replication.progress()
-                nothing_new = not searching and next_index > progress.last_log_index
-                if heartbeat or not nothing_new:
-                    prev_term = self._replication.term_at(next_index - 1)
-                    if prev_term is None:
-                        raise StorageError(f"log entry {next_index - 1} is missing")
-                    entries = () if searching else self._batch_from(next_index)
-            except StorageError as error:
-                with self._lock:
-                    if self._senders.get(peer_id) is not sender:
-                        return None  # A new leader may have replaced these entries.
-                    self._stop_after_log_error(error)
-                raise
-            with self._lock:
-                if self._senders.get(peer_id) is not sender:
-                    return None
-                if heartbeat or not nothing_new:
-                    break
-                if self._groups_added == groups_added:
-                    # Release under the same lock, so a new entry cannot be overlooked.
-                    self._release_sender(peer_id, sender)
-                    return None
+                    return None  # A new leader may have replaced these entries.
+                self._stop_after_log_error(error)
+            raise
+        with self._lock:
+            if self._senders.get(peer_id) is not sender:
+                return None
         return cluster.AppendEntriesRequest(
             term=term,
             leader_id=self._node_id,
             prev_log_index=next_index - 1,
             prev_log_term=prev_term,
             entries=entries,
-            leader_commit=progress.commit_index,
+            leader_commit=commit_index,
         )
 
     def _handle_append_response(
@@ -623,16 +624,9 @@ class RaftConsensus:
         The leader checks this after every reply, not only after a commit. Entries can
         still wait from before its election, for example when applying failed then.
         """
-        # Read without the lock. A commit after this read is followed by its own call.
-        try:
-            progress = self._replication.progress()
-        except StorageError as error:
-            with self._lock:
-                self._stop_after_log_error(error)
-            raise
         with self._lock:
             start_worker = (
-                progress.commit_index > progress.last_applied and self._reserve_applying()
+                self._commit_index > self._applied_index and self._reserve_applying()
             )
         if start_worker:
             self._start_or_undo(self._apply_committed_entries, undo=self._release_applying)
@@ -695,10 +689,11 @@ class RaftConsensus:
         """Take over and add a no-op, which lets this term commit older entries."""
         # Append first: a node that cannot write its log must not lead.
         with self._log_errors_stop_node():
-            last_index = self._replication.progress().last_log_index
+            progress = self._replication.progress()
+            first_index = progress.last_log_index + 1
             self._replication.append_local(
                 cluster.LogEntry(
-                    log_index=last_index + 1,
+                    log_index=first_index,
                     term=self._term,
                     logical_clock=self._clock.tick(),
                     no_op=cluster.NoOp(),
@@ -706,7 +701,10 @@ class RaftConsensus:
             )
         self._role = auction.NODE_ROLE_LEADER
         self._leader_id = self._node_id
-        self._next_index = {peer_id: last_index + 1 for peer_id in self._peer_ids}
+        self._first_index = self._last_index = first_index
+        self._commit_index = progress.commit_index
+        self._applied_index = max(self._applied_index, progress.last_applied)
+        self._next_index = {peer_id: first_index for peer_id in self._peer_ids}
         self._match_index = {peer_id: 0 for peer_id in self._peer_ids}
         self._searching = {}
         self._senders = {}
@@ -768,24 +766,23 @@ class RaftConsensus:
         code = auction.RESULT_CODE_RETRY
         try:
             with self._log_errors_stop_node():
-                progress = self._replication.progress()
-                unapplied = progress.last_log_index - progress.last_applied
+                unapplied = self._last_index - self._applied_index
                 room = _MAX_UNAPPLIED_ENTRIES - unapplied
                 group, same_no_op = self._take_proposals(room, now)
                 if not group:
                     return False
-                for index, proposal in enumerate(group, start=progress.last_log_index + 1):
+                for index, proposal in enumerate(group, start=self._last_index + 1):
                     proposal.entry.log_index = index
                     proposal.entry.term = self._term
                     proposal.entry.logical_clock = self._clock.tick()
                 merged = self._replication.merge_entries(
-                    progress.last_log_index,
-                    progress.last_log_term,
+                    self._last_index,
+                    self._term,  # Its first own entry comes before every client entry.
                     [proposal.entry for proposal in group],
                 )
                 if not merged.matched:
                     raise StorageError("the log changed while entries were added")
-            self._groups_added += 1
+            self._last_index += len(group)
             code = auction.RESULT_CODE_OK
         except StorageError:
             pass  # The node has stopped leading, and the error is already in its log.
@@ -855,19 +852,18 @@ class RaftConsensus:
         A later leader can still replace an older entry, even one that a majority has.
         Such an entry is committed together with the first one of this term after it.
         """
+        # The leader's own copy counts too. Nodes that are down count as zero.
+        saved = sorted([self._last_index, *self._match_index.values()], reverse=True)
+        index = saved[self._majority - 1]
+        if index <= self._commit_index or index < self._first_index:
+            return
         with self._log_errors_stop_node():
-            progress = self._replication.progress()
-            # The leader's own copy counts too. Nodes that are down count as zero.
-            saved = sorted([progress.last_log_index, *self._match_index.values()], reverse=True)
-            index = saved[self._majority - 1]
-            if index <= progress.commit_index:
-                return
-            term = self._replication.term_at(index)
-            if term is None:
+            # The leader counted its own copy, so make sure that it still has the entry.
+            if self._replication.term_at(index) != self._term:
                 raise StorageError(f"log entry {index} is missing")
-            if term == self._term:
-                self._replication.advance_commit(index)
-                logger.debug("%s committed entry %d in term %d", self._node_id, index, term)
+            self._replication.advance_commit(index)
+        self._commit_index = index
+        logger.debug("%s committed entry %d in term %d", self._node_id, index, self._term)
 
     def _reserve_applying(self) -> bool:
         """True if the caller must start the worker once it has released the lock."""

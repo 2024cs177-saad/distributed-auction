@@ -146,9 +146,28 @@ def test_unreadable_log_gives_an_answer_at_once(nodes) -> None:
     def fail():
         raise StorageError("cannot read")
 
-    nodes.logs["n1"].progress = fail
-    assert Callers(nodes, "n1").propose(bid()).result(SOON) == NOT_LEADER
-    assert nodes.nodes["n1"]._proposals == []
+    nodes.logs["n1"].progress = fail  # The entry is saved, but cannot be applied.
+    result = nodes.nodes["n1"].submit(bid().bid, deadline=nodes.time + 60)
+    assert result.code == RETRY
+    assert nodes.nodes["n1"].leader_id() is None
+
+
+def test_leader_does_not_read_its_position_from_the_disk_for_every_entry(nodes) -> None:
+    """These reads happened while the lock was held, and delayed the heartbeats."""
+    nodes.network.isolate("n1")
+    log, reads = nodes.logs["n1"], []
+    progress = log.progress
+
+    def count():
+        reads.append(1)
+        return progress()
+
+    log.progress = count
+    callers = Callers(nodes, "n1")
+    assert [callers.propose(bid(f"{n}")).result(SOON) for n in range(5)] == [OK] * 5
+    nodes.nodes["n1"].on_timer(nodes.time + 1)
+    assert reads == []
+    assert progress().last_log_index == 6
 
 
 def test_no_entry_is_added_while_too_many_are_unapplied(nodes) -> None:

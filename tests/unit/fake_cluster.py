@@ -4,6 +4,7 @@ from collections.abc import Callable
 from functools import partial
 
 from proto import auction_pb2 as auction
+from proto import cluster_pb2 as cluster
 from src.contracts import LogicalClock, PeerTransport
 from src.election import RaftConsensus
 from tests.unit.fakes import (
@@ -104,3 +105,13 @@ class FakeCluster:
 
     def leaders(self) -> list[str]:
         return [n for n in self.node_ids if self.role(n) == auction.NODE_ROLE_LEADER]
+
+
+def save_as_leader(node: RaftConsensus, entry: cluster.LogEntry) -> int:
+    """Save an entry like the leader does, but without its limit and without sending."""
+    with node._lock:
+        assert node._role == auction.NODE_ROLE_LEADER
+        entry.log_index, entry.term = node._last_index + 1, node._term
+        assert node._replication.merge_entries(node._last_index, node._term, [entry]).matched
+        node._last_index += 1
+        return entry.log_index

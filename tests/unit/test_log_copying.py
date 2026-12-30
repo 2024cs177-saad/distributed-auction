@@ -10,7 +10,7 @@ from proto import cluster_pb2 as cluster
 from src import election
 from src.contracts import HardState, TransportError
 from src.election import RaftConsensus
-from tests.unit.fake_cluster import FakeCluster
+from tests.unit.fake_cluster import FakeCluster, save_as_leader
 from tests.unit.fakes import (
     FakeFailureMonitor,
     FakeHardStateStore,
@@ -23,11 +23,10 @@ LEADER = auction.NODE_ROLE_LEADER
 FOLLOWER = auction.NODE_ROLE_FOLLOWER
 
 
-def add_entries(log: FakeReplication, count: int, *, term: int = 1, size: int = 1) -> None:
-    for _ in range(count):
-        index = log.progress().last_log_index + 1
-        bid = auction.BidRequest(request_id=f"{term}-{index}-".ljust(size, "x"))
-        log.append_local(cluster.LogEntry(log_index=index, term=term, bid=bid))
+def add_entries(leader: RaftConsensus, count: int, *, size: int = 1) -> None:
+    for number in range(count):
+        bid = auction.BidRequest(request_id=f"{leader._term}-{number}-".ljust(size, "x"))
+        save_as_leader(leader, cluster.LogEntry(bid=bid))
 
 
 def whole_log(nodes: FakeCluster, node_id: str) -> tuple[cluster.LogEntry, ...]:
@@ -59,7 +58,7 @@ def test_follower_that_was_cut_off_catches_up_in_batches(make_cluster) -> None:
     nodes = make_cluster()
     nodes.time_out("n1")
     nodes.network.isolate("n3")
-    add_entries(nodes.logs["n1"], 250)
+    add_entries(nodes.nodes["n1"], 250)
     nodes.heartbeat("n1")
     assert whole_log(nodes, "n2") == whole_log(nodes, "n1")
     assert len(whole_log(nodes, "n3")) == 1
@@ -74,12 +73,12 @@ def test_follower_that_was_cut_off_catches_up_in_batches(make_cluster) -> None:
 def test_new_leader_finds_where_the_logs_differ_and_replaces_the_rest(make_cluster) -> None:
     nodes = make_cluster()
     nodes.time_out("n1")
-    add_entries(nodes.logs["n1"], 2)
+    add_entries(nodes.nodes["n1"], 2)
     nodes.heartbeat("n1")  # All three logs hold entries 1 to 3.
     nodes.network.isolate("n1")
-    add_entries(nodes.logs["n1"], 4)  # Only on the old leader, so never committed.
+    add_entries(nodes.nodes["n1"], 4)  # Only on the old leader, so never committed.
     nodes.time_out("n2")
-    add_entries(nodes.logs["n2"], 6, term=2)
+    add_entries(nodes.nodes["n2"], 6)
     nodes.heartbeat("n2")
 
     nodes.network.heal()
@@ -93,7 +92,7 @@ def test_no_entries_are_sent_until_the_logs_match(make_cluster) -> None:
     nodes = make_cluster()
     nodes.network.isolate("n3")
     nodes.time_out("n1")
-    add_entries(nodes.logs["n1"], 3)
+    add_entries(nodes.nodes["n1"], 3)
     nodes.heartbeat("n1")
     nodes.time_out("n2")  # n2 does not know what n3 has.
     requests = record_requests(nodes, "n2", to="n3")
@@ -109,7 +108,10 @@ def test_no_entries_are_sent_until_the_logs_match(make_cluster) -> None:
 def test_new_leader_finds_the_match_in_a_long_log_with_few_messages(shared) -> None:
     nodes = FakeCluster()
     nodes.network.isolate("n3")
-    add_entries(nodes.logs["n1"], 300)
+    for index in range(1, 301):
+        nodes.logs["n1"].append_local(
+            cluster.LogEntry(log_index=index, term=1, no_op=cluster.NoOp())
+        )
     nodes.logs["n3"].merge_entries(0, 0, nodes.logs["n1"].entries_from(1, limit=shared))
     for node_id in ("n1", "n3"):
         nodes.stores[node_id].save_hard_state(HardState(1, None))
@@ -128,7 +130,7 @@ def test_lost_message_changes_nothing_and_is_sent_again(make_cluster, lost) -> N
     nodes = make_cluster()
     nodes.time_out("n1")
     leader = nodes.nodes["n1"]
-    add_entries(nodes.logs["n1"], 2)
+    add_entries(nodes.nodes["n1"], 2)
     nodes.network.block(*lost)
     requests = record_requests(nodes, "n1", to="n2")
     for _ in range(3):
@@ -155,7 +157,7 @@ def test_late_or_repeated_replies_never_move_a_follower_back() -> None:
     leader = nodes.nodes["n1"]
     requests = record_requests(nodes, "n1", to="n2")
     nodes.heartbeat("n1")
-    add_entries(nodes.logs["n1"], 4)
+    add_entries(nodes.nodes["n1"], 4)
     nodes.heartbeat("n1")
     old, new = requests
     leader._senders["n2"] = sender = object()
@@ -172,7 +174,7 @@ def test_replies_from_an_earlier_leadership_do_not_count() -> None:
     nodes = FakeCluster()
     nodes.time_out("n1")
     leader = nodes.nodes["n1"]
-    add_entries(nodes.logs["n1"], 3)
+    add_entries(nodes.nodes["n1"], 3)
     transport, late = nodes.transports["n1"], []
     send = transport.append_entries
 
@@ -217,7 +219,7 @@ def test_finished_worker_does_not_release_its_successor() -> None:
 def test_reply_with_a_higher_term_ends_leadership_and_sending(make_cluster) -> None:
     nodes = make_cluster()
     nodes.time_out("n1")
-    add_entries(nodes.logs["n1"], 250)
+    add_entries(nodes.nodes["n1"], 250)
     transport, sent = nodes.transports["n1"], []
 
     def answer_with_term_7(peer_id, request, *, deadline):
@@ -256,9 +258,9 @@ def test_batches_are_limited_by_size_but_a_large_entry_is_still_sent(monkeypatch
     monkeypatch.setattr(election, "_MAX_BATCH_BYTES", 1000)
     nodes = FakeCluster()
     nodes.time_out("n1")
-    add_entries(nodes.logs["n1"], 5, size=400)
-    add_entries(nodes.logs["n1"], 1, size=5000)
-    add_entries(nodes.logs["n1"], 1, size=400)
+    add_entries(nodes.nodes["n1"], 5, size=400)
+    add_entries(nodes.nodes["n1"], 1, size=5000)
+    add_entries(nodes.nodes["n1"], 1, size=400)
     requests = record_requests(nodes, "n1", to="n2")
     nodes.heartbeat("n1")
     assert [len(request.entries) for request in requests] == [2, 2, 1, 1, 1]
@@ -278,7 +280,7 @@ def test_unexpected_error_does_not_leave_a_follower_busy() -> None:
     with pytest.raises(KeyError):  # In a real node this ends only the worker's thread.
         nodes.heartbeat("n1")
     transport.append_entries = send
-    add_entries(nodes.logs["n1"], 1)
+    add_entries(nodes.nodes["n1"], 1)
     for _ in range(2):
         nodes.nodes["n1"]._senders.pop("n3", None)  # Its worker never ran in this test.
         nodes.heartbeat("n1")
@@ -312,25 +314,25 @@ class SlowFollower:
         return reply(match=match)
 
 
-def threaded_leader(transport, run_in_background) -> tuple[RaftConsensus, FakeReplication]:
-    monitor, log = FakeFailureMonitor(), FakeReplication()
+def threaded_leader(transport, run_in_background) -> RaftConsensus:
+    monitor = FakeFailureMonitor()
     node = RaftConsensus(
-        "n1", ["n2", "n3"], hard_state_store=FakeHardStateStore(), replication=log,
+        "n1", ["n2", "n3"], hard_state_store=FakeHardStateStore(), replication=FakeReplication(),
         clock=FakeLogicalClock(), monitor=monitor, transport=transport,
         now=lambda: 0.0, run_in_background=run_in_background,
     )
     monitor.expire()
     node.on_timer(0.0)
-    return node, log
+    return node
 
 
 def test_slow_follower_gets_one_message_at_a_time_and_delays_nobody() -> None:
     transport, calls = SlowFollower(), BackgroundCalls()
-    node, log = threaded_leader(transport, calls.run)
+    node = threaded_leader(transport, calls.run)
     try:
         assert transport.arrived.wait(timeout=5)
         for beat in range(1, 21):
-            add_entries(log, 1)
+            add_entries(node, 1)
             node.on_timer(beat * 0.1)
         limit = threading.Event()
         for _ in range(500):  # n3 must finish while n2 still has not answered.
@@ -357,7 +359,7 @@ def test_sending_starts_again_when_a_thread_was_not_available() -> None:
             raise RuntimeError("can't start new thread")
         tasks.append(task)
 
-    node, _ = threaded_leader(transport, run)
+    node = threaded_leader(transport, run)
     full[0] = True
     tasks.pop(0)()  # Wins the election, but cannot start any worker.
     assert node.status().role == LEADER
@@ -372,7 +374,7 @@ def test_sending_starts_again_when_a_thread_was_not_available() -> None:
 def test_transport_errors_are_not_mistaken_for_a_different_log() -> None:
     nodes = FakeCluster()
     nodes.time_out("n1")
-    add_entries(nodes.logs["n1"], 3)
+    add_entries(nodes.nodes["n1"], 3)
 
     def fail(peer_id, request, *, deadline):
         raise TransportError("INTERNAL: the follower could not save")
@@ -412,25 +414,44 @@ def test_slow_disk_reads_of_a_sender_do_not_block_the_timer() -> None:
     assert not blocked
 
 
-def test_entry_that_arrives_after_the_last_read_is_not_overlooked() -> None:
+def test_entry_that_arrives_while_its_sender_is_busy_is_not_overlooked() -> None:
     nodes = FakeCluster()
     nodes.time_out("n1")
-    leader, log = nodes.nodes["n1"], nodes.logs["n1"]
+    leader = nodes.nodes["n1"]
     entry = cluster.LogEntry(bid=auction.BidRequest(request_id="late"))
-    progress = log.progress
+    start_applying = leader._start_applying
 
-    def progress_then_new_entry():
-        result = progress()
-        caller = sys._getframe(1)
-        # The heartbeat was answered, and the sender looks for more entries.
-        if caller.f_code.co_name == "_next_append" and not caller.f_locals["heartbeat"]:
-            log.progress = progress
-            leader._propose(entry, deadline=nodes.time + 1)
-        return result
+    def new_entry_first():
+        # The heartbeat was answered, but its sender has not looked for more entries yet.
+        leader._start_applying = start_applying
+        assert set(leader._senders) == {"n2", "n3"}
+        leader._propose(entry, deadline=nodes.time + 1)
+        start_applying()
 
-    log.progress = progress_then_new_entry
+    leader._start_applying = new_entry_first
     nodes.heartbeat("n1")
-    assert log.progress == progress
+    assert leader._start_applying == start_applying
+    for node_id in ("n2", "n3"):
+        assert whole_log(nodes, node_id)[-1] == entry  # Without another heartbeat.
+
+
+def test_entry_that_arrives_just_after_a_sender_finished_gets_a_new_sender() -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    leader = nodes.nodes["n1"]
+    entry = cluster.LogEntry(bid=auction.BidRequest(request_id="late"))
+    next_append = leader._next_append
+
+    def new_entry_afterwards(*args, **kwargs):
+        request = next_append(*args, **kwargs)
+        if request is None:  # Nothing left to send, but the worker still runs.
+            leader._next_append = next_append
+            leader._propose(entry, deadline=nodes.time + 1)
+        return request
+
+    leader._next_append = new_entry_afterwards
+    nodes.heartbeat("n1")
+    assert leader._next_append == next_append
     for node_id in ("n2", "n3"):
         assert whole_log(nodes, node_id)[-1] == entry  # Without another heartbeat.
 
@@ -442,24 +463,23 @@ def test_leader_that_is_replaced_during_a_read_sends_nothing(next_index) -> None
     nodes.time_out("n1")
     nodes.heartbeat("n1")
     nodes.network.isolate("n1")
-    add_entries(nodes.logs["n1"], 5)
+    add_entries(nodes.nodes["n1"], 5)
     nodes.time_out("n2")
     nodes.network.heal()
     leader, log = nodes.nodes["n1"], nodes.logs["n1"]
     leader._next_index = {"n2": next_index, "n3": next_index}
     requests = [record_requests(nodes, "n1", to=peer_id) for peer_id in ("n2", "n3")]
-    progress = log.progress
+    term_at = log.term_at
 
-    def progress_then_replaced():
-        result = progress()
+    def replaced_before_reading(index):
         if sys._getframe(1).f_code.co_name == "_next_append":
-            log.progress = progress
+            log.term_at = term_at
             nodes.heartbeat("n2")  # Replaces the five entries of n1.
-        return result
+        return term_at(index)
 
-    log.progress = progress_then_replaced
+    log.term_at = replaced_before_reading
     nodes.heartbeat("n1")
-    assert log.progress == progress
+    assert log.term_at == term_at
     assert requests == [[], []]
     assert nodes.leaders() == ["n2"]
     assert whole_log(nodes, "n1") == whole_log(nodes, "n2")

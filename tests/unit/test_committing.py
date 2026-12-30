@@ -6,17 +6,15 @@ from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
 from src import election
 from src.contracts import HardState, LogProgress, StorageError, TransportError
-from tests.unit.fake_cluster import FakeCluster
-from tests.unit.fakes import FakeReplication
+from src.election import RaftConsensus
+from tests.unit.fake_cluster import FakeCluster, save_as_leader
 
 FOLLOWER = auction.NODE_ROLE_FOLLOWER
 
 
-def add_bid(log: FakeReplication, term: int, name: str = "bid") -> int:
-    index = log.progress().last_log_index + 1
-    bid = auction.BidRequest(request_id=f"{name}-{index}")
-    log.append_local(cluster.LogEntry(log_index=index, term=term, bid=bid))
-    return index
+def add_bid(leader: RaftConsensus, name: str = "bid") -> int:
+    bid = auction.BidRequest(request_id=f"{name}-{leader._last_index + 1}")
+    return save_as_leader(leader, cluster.LogEntry(bid=bid))
 
 
 def committed(nodes: FakeCluster, node_id: str) -> int:
@@ -49,7 +47,7 @@ def test_entry_is_committed_only_with_a_majority_of_all_nodes(
     nodes.heartbeat("n1")
     for down in nodes.node_ids[copies:]:
         nodes.network.isolate(down)
-    index = add_bid(nodes.logs["n1"], term=1)
+    index = add_bid(nodes.nodes["n1"])
     for _ in range(3):  # Repeated confirmations from one node count once.
         nodes.heartbeat("n1")
     assert committed(nodes, "n1") == (index if expected else 1)
@@ -68,7 +66,7 @@ def test_commit_uses_the_position_that_a_majority_has_reached() -> None:
     nodes.time_out("n1")
     for behind in ("n5", "n4", "n3", "n2"):  # n5 stops first, so it has the least.
         nodes.network.isolate(behind)
-        add_bid(nodes.logs["n1"], term=1)
+        add_bid(nodes.nodes["n1"])
         nodes.heartbeat("n1")
     leader = nodes.nodes["n1"]
     assert leader._match_index == {"n2": 4, "n3": 3, "n4": 2, "n5": 1}
@@ -128,7 +126,7 @@ def test_older_entries_are_committed_with_the_first_one_of_the_new_term(make_clu
     nodes.network.block("n2", "n1")
     nodes.network.block("n3", "n1")
     for _ in range(3):
-        add_bid(nodes.logs["n1"], term=1)
+        add_bid(nodes.nodes["n1"])
     nodes.heartbeat("n1")  # Everyone saves them, but the leader never hears about it.
     assert [committed(nodes, node_id) for node_id in nodes.node_ids] == [1, 1, 1]
     nodes.network.isolate("n1")
@@ -143,12 +141,12 @@ def test_isolated_leader_commits_nothing_and_its_entries_are_replaced(make_clust
     nodes.heartbeat("n1")
     nodes.network.isolate("n1")
     for _ in range(3):
-        add_bid(nodes.logs["n1"], term=1, name="lost")
+        add_bid(nodes.nodes["n1"], name="lost")
         nodes.heartbeat("n1")
     assert committed(nodes, "n1") == 1
 
     nodes.time_out("n2")
-    index = add_bid(nodes.logs["n2"], term=2, name="kept")
+    index = add_bid(nodes.nodes["n2"], name="kept")
     nodes.heartbeat("n2")
     assert committed(nodes, "n2") == index
     nodes.network.heal()
@@ -169,7 +167,7 @@ def test_leader_that_cannot_save_the_commit_stops_leading() -> None:
         raise StorageError("disk is full")
 
     log.advance_commit = fail
-    index = add_bid(log, term=1)
+    index = add_bid(nodes.nodes["n1"])
     nodes.heartbeat("n1")
     assert nodes.role("n1") == FOLLOWER
     assert log.progress() == LogProgress(index, 1, 1, 1)
@@ -183,7 +181,7 @@ def test_leader_with_a_missing_entry_does_not_commit_it() -> None:
     nodes = FakeCluster()
     nodes.time_out("n1")
     log = nodes.logs["n1"]
-    index = add_bid(log, term=1)
+    index = add_bid(nodes.nodes["n1"])
     transport = nodes.transports["n1"]
     send = transport.append_entries
 
@@ -217,3 +215,52 @@ def test_leader_applies_entries_that_waited_since_before_its_election() -> None:
         nodes.heartbeat("n2")
     assert nodes.leaders() == ["n2"]
     assert log.progress() == LogProgress(2, 2, 2, 2)
+
+
+def test_leader_again_starts_from_its_log_and_not_from_old_numbers() -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    nodes.heartbeat("n1")
+    nodes.network.isolate("n1")
+    for _ in range(4):
+        add_bid(nodes.nodes["n1"], name="lost")  # Its log ends at 5 now.
+    nodes.time_out("n2")
+    add_bid(nodes.nodes["n2"], name="kept")
+    nodes.heartbeat("n2")
+    nodes.network.heal()
+    for _ in range(3):
+        nodes.heartbeat("n2")
+    assert nodes.logs["n1"].progress() == LogProgress(3, 2, 3, 3)  # And at 3 again here.
+    nodes.time_out("n1")
+    assert nodes.leaders() == ["n1"]
+    assert add_bid(nodes.nodes["n1"]) == 5
+    nodes.heartbeat("n1")
+    assert terms(nodes, "n1") == terms(nodes, "n2") == [1, 2, 2, 3, 3]
+    assert nodes.logs["n1"].progress() == LogProgress(5, 3, 5, 5)
+
+
+def test_leader_that_lost_an_entry_does_not_send_a_message_without_it() -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    log = nodes.logs["n1"]
+    add_bid(nodes.nodes["n1"])
+    log.entries_from = lambda index, *, limit: ()
+    nodes.heartbeat("n1")
+    assert nodes.nodes["n1"].leader_id() is None
+    assert nodes.logs["n2"].progress().last_log_index == 1
+
+
+def test_new_leader_tells_followers_what_was_committed_before_its_term() -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    nodes.heartbeat("n1")
+    first_messages = []
+
+    def record(peer_id, request, *, deadline):
+        first_messages.append(request.leader_commit)
+        raise TransportError("lost")
+
+    nodes.transports["n2"].append_entries = record
+    nodes.time_out("n2")
+    assert nodes.role("n2") == auction.NODE_ROLE_LEADER
+    assert set(first_messages) == {1}
