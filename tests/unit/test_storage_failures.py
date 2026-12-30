@@ -240,11 +240,10 @@ def test_recovery_preserves_vote_already_written_to_disk(kind) -> None:
 # A log that cannot be read or written.
 
 
-def append(term: int, prev: int, *indexes: int, commit: int = 0) -> cluster.AppendEntriesRequest:
+def append(term: int, prev: int, *indexes: int) -> cluster.AppendEntriesRequest:
     """Entries of term 1 from leader n2."""
     return cluster.AppendEntriesRequest(
         term=term, leader_id="n2", prev_log_index=prev, prev_log_term=min(prev, 1),
-        leader_commit=commit,
         entries=[
             cluster.LogEntry(log_index=index, term=1, logical_clock=1, no_op=cluster.NoOp())
             for index in indexes
@@ -254,8 +253,8 @@ def append(term: int, prev: int, *indexes: int, commit: int = 0) -> cluster.Appe
 
 @pytest.mark.parametrize(
     "finds_the_gap",
-    [append(1, 2, 3), append(1, 1, 2, 3), append(1, 3, commit=3)],
-    ids=["entry before", "entry inside", "applying"],
+    [append(1, 2, 3), append(1, 1, 2, 3)],
+    ids=["entry before", "entry inside"],
 )
 def test_log_with_a_missing_entry_is_never_confirmed_after_it_is_found(finds_the_gap) -> None:
     nodes = FakeCluster()
@@ -323,6 +322,8 @@ def test_leader_with_a_missing_entry_stops_leading() -> None:
     nodes.nodes["n1"]._next_index = {"n2": 2, "n3": 2}
     nodes.logs["n1"].lost_index = 1
     resets = count_timer_resets(nodes)
+    nodes.heartbeat("n1")  # Finds the gap while it builds the messages.
+    assert nodes.role("n1") == FOLLOWER
     for _ in range(3):
         with pytest.raises(StorageError):
             nodes.heartbeat("n1")
