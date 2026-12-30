@@ -46,6 +46,7 @@ def noop(index: int, term: int = 1) -> cluster.LogEntry:
 
 def test_empty_log_progress_and_sentinel(replication: SQLiteReplication) -> None:
     assert replication.progress() == LogProgress(0, 0, 0, 0)
+    assert replication.validated_progress() == LogProgress(0, 0, 0, 0)
     assert replication.term_at(0) == 0
     assert replication.term_at(1) is None
     assert replication.matches_prefix(0, 0)
@@ -70,6 +71,7 @@ def test_prefix_matches_without_changing_persisted_state(
 
     reopened = SQLiteReplication(SQLiteStorage.open(path), NoOpMachine())
     assert reopened.progress() == LogProgress(2, 3, 1, 0)
+    assert reopened.validated_progress() == LogProgress(2, 3, 1, 0)
     assert reopened.entries_from(1, limit=3) == entries
 
 
@@ -436,6 +438,8 @@ def test_prefix_checks_only_requested_indexes_without_decoding_history(
     with pytest.raises(StorageError, match="Gap in persisted log"):
         replication.matches_prefix(5, 1)
     assert replication.progress() == LogProgress(5, 1, 0, 0)
+    with pytest.raises(StorageError, match="Gap in persisted log through index 5"):
+        replication.validated_progress()
 
 
 def test_standalone_prefix_check_uses_one_read_snapshot(

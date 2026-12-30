@@ -42,7 +42,7 @@ Signatures omit `self`. `cluster` and `auction` are the generated protobuf modul
 
 | Signature | Behavior and guarantees |
 | --- | --- |
-| `progress() -> LogProgress` | Read tail index and term, commit, and applied watermarks from one snapshot; invalid persisted progress fails. |
+| `progress() -> LogProgress` | Read tail index and term, commit, and applied watermarks from one snapshot without scanning for gaps; invalid persisted progress fails. |
 | `term_at(index: int) -> int \| None` | Nonnegative index. Return zero at the sentinel, the stored term at a real entry, or `None` for an absent row. This point lookup is not a continuity check. |
 | `entries_from(index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]` | Positive start and limit. Return detached, ordered entries up to the limit, or empty beyond the tail; fail on a detected gap or invalid decoded entry. |
 | `append_local(entry: cluster.LogEntry) -> None` | Validate the entry and append at exactly the next index with a nondecreasing term. Return after durable commit; do not advance either watermark. |
@@ -75,6 +75,8 @@ Finding the requested term at index N does not prove that rows 1 through N all e
 
 The standalone check uses one read snapshot and can become stale immediately. Reconciliation repeats the check in its writer transaction. A gap beyond the requested range is not certified by either operation.
 
+`SQLiteReplication.validated_progress()` is a concrete facade method, not part of the shared protocol. It returns the same `LogProgress` as a healthy ordinary read, but counts indexes through the observed tail within the same storage snapshot. It propagates `StorageError` without falling back to `progress()`. The count is linear in the rows visited, skips an empty log, and does not decode payloads or check historical terms or application records. Consensus integration is separate: use the checked read before campaigning and again before promotion under serialized node ownership. The snapshot is not a reservation and does not replace reconciliation's bounded prefix check.
+
 ## 6. Atomic follower log reconciliation
 
 `merge_entries()` validates the predecessor counters and the **entire** incoming batch before returning an ordinary mismatch. It reuses storage's structural checks through `_RaftLog._sequential_rows()`. Within the writer transaction, `_merge_scoped()` checks predecessor continuity, reads just the overlap, skips exact matches, and checks all overlapping entries for gaps, content disagreements or committed conflicts before writing. It appends missing entries or atomically replaces the suffix from the first uncommitted term conflict. A heartbeat or short matching batch does not trim an extra local suffix.
@@ -98,6 +100,7 @@ Examples use `index/term`; assume the auction opens at index 1 and the requested
 | Operation | SQLite boundary |
 | --- | --- |
 | Progress and auction/request/result reads | One read transaction per call; the auction and its watermark come from the same snapshot. |
+| Validated progress | One read transaction for the tail, both watermarks, and continuity through that tail. |
 | Term lookup / entry batch | One statement per call; neither checks historical prefix continuity. |
 | Standalone prefix check | One read transaction for the predecessor and its continuity checks; it cannot authorize a later write. |
 | Local append / merge | A writer transaction per call; suffix deletion and replacement commit together. |

@@ -11,7 +11,7 @@ import pytest
 from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
 from src.contracts import LogProgress, StorageError
-from src.storage import SQLiteStorage
+from src.storage import SQLiteStorage, _RaftLog
 
 
 @pytest.fixture
@@ -45,6 +45,7 @@ def test_empty_progress_does_not_write(storage: SQLiteStorage, path: Path) -> No
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         assert storage.progress() == LogProgress(0, 0, 0, 0)
+        assert storage.validated_progress() == LogProgress(0, 0, 0, 0)
     storage.advance_commit(0)
     assert SQLiteStorage.open(path).progress() == LogProgress(0, 0, 0, 0)
 
@@ -134,6 +135,8 @@ def test_missing_progress_is_not_recreated(populated: SQLiteStorage, path: Path)
     with pytest.raises(StorageError, match="singleton"):
         populated.progress()
     with pytest.raises(StorageError, match="singleton"):
+        populated.validated_progress()
+    with pytest.raises(StorageError, match="singleton"):
         populated.advance_commit(0)
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT * FROM replication_progress").fetchall() == []
@@ -151,6 +154,8 @@ def test_invalid_persisted_progress_is_not_repaired(
         )
     with pytest.raises(StorageError, match="Invalid replication progress"):
         populated.progress()
+    with pytest.raises(StorageError, match="Invalid replication progress"):
+        populated.validated_progress()
     with pytest.raises(StorageError, match="Invalid replication progress"):
         populated.advance_commit(7)
     with pytest.raises(StorageError, match="Invalid replication progress"):
@@ -172,6 +177,7 @@ def test_reopen_distinguishes_applied_committed_unapplied_and_uncommitted(
     reopened = SQLiteStorage.open(path)
     progress = reopened.progress()
     assert progress == LogProgress(7, 2, 5, applied)
+    assert reopened.validated_progress() == progress
     unapplied_count = progress.commit_index - progress.last_applied
     if unapplied_count:
         remaining = reopened.entries_from(progress.last_applied + 1, limit=unapplied_count)
@@ -325,3 +331,80 @@ def test_progress_read_keeps_its_snapshot_when_a_writer_commits_between_queries(
             resume_reader.set()
         assert old_read.result(timeout=10) == LogProgress(1, 1, 0, 0)
     assert storage.progress() == LogProgress(3, 2, 2, 0)
+
+
+@pytest.mark.parametrize("missing", [1, 2, 4], ids=["first", "committed", "uncommitted"])
+def test_validated_progress_rejects_gaps_without_changing_data(
+    populated: SQLiteStorage, path: Path, missing: int,
+) -> None:
+    populated.advance_commit(3)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("DELETE FROM raft_log WHERE log_index = ?", (missing,))
+
+    with closing(sqlite3.connect(path)) as conn:
+        before = list(conn.iterdump())
+        # The watermark and tail still agree; the checked read must find the gap.
+        assert populated.progress() == LogProgress(7, 2, 3, 0)
+        with pytest.raises(StorageError, match="Gap in persisted log through index 7"):
+            populated.validated_progress()
+        assert list(conn.iterdump()) == before
+
+
+def test_validated_progress_checks_indexes_without_decoding_or_writing(
+    populated: SQLiteStorage, path: Path,
+) -> None:
+    with closing(sqlite3.connect(path)) as conn:
+        with conn:
+            conn.execute("UPDATE raft_log SET command_payload = X'FF' WHERE log_index = 1")
+        conn.execute("BEGIN IMMEDIATE")
+        # A healthy index range can be read while a separate writer has the lock,
+        # and payload damage is outside the scope of this check.
+        assert populated.validated_progress() == LogProgress(7, 2, 0, 0)
+        with pytest.raises(StorageError, match="Invalid persisted log entry at index 1"):
+            populated.entries_from(1, limit=1)
+
+
+def test_validated_progress_skips_empty_count_and_propagates_read_failure(
+    storage: SQLiteStorage, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connect = sqlite3.connect
+
+    def authorize(action: int, _argument: str | None, function: str | None, *_: object) -> int:
+        if action == sqlite3.SQLITE_FUNCTION and function == "count":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def deny_count(*args, **kwargs) -> sqlite3.Connection:
+        conn = connect(*args, **kwargs)
+        conn.set_authorizer(authorize)
+        return conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", deny_count)
+        assert storage.validated_progress() == LogProgress(0, 0, 0, 0)
+        storage.append_local(entry(1))
+        assert storage.progress() == LogProgress(1, 1, 0, 0)
+        with pytest.raises(StorageError, match="not authorized") as caught:
+            storage.validated_progress()
+        assert isinstance(caught.value.__cause__, sqlite3.Error)
+    assert storage.validated_progress() == LogProgress(1, 1, 0, 0)
+
+
+def test_validated_progress_checks_continuity_in_the_progress_snapshot(
+    populated: SQLiteStorage, path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    populated.advance_commit(3)
+    require_contiguous_prefix = _RaftLog.require_contiguous_prefix
+
+    def remove_entry_before_count(log: _RaftLog, through_index: int) -> None:
+        # WAL permits this commit after the reader has observed its tail and watermarks.
+        with closing(sqlite3.connect(path, timeout=0)) as writer, writer:
+            assert writer.execute("DELETE FROM raft_log WHERE log_index = 2").rowcount == 1
+        require_contiguous_prefix(log, through_index)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_RaftLog, "require_contiguous_prefix", remove_entry_before_count)
+        assert populated.validated_progress() == LogProgress(7, 2, 3, 0)
+
+    with pytest.raises(StorageError, match="Gap in persisted log through index 7"):
+        populated.validated_progress()

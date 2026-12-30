@@ -259,16 +259,19 @@ class _RaftLog:
             raise StorageError(f"Gap in persisted log at index {index}")
         if persisted_term != term:
             return False
-        if index == 0:
-            return True
+        self.require_contiguous_prefix(index)
+        return True
 
+    def require_contiguous_prefix(self, through_index: int) -> None:
+        """Check indexes through a known position on the caller's snapshot."""
+        if through_index == 0:
+            return
         # A primary key allows at most one row for each integer in this range.
         (count,) = self._connection.execute(
-            "SELECT COUNT(*) FROM raft_log WHERE log_index BETWEEN 1 AND ?", (index,)
+            "SELECT COUNT(*) FROM raft_log WHERE log_index BETWEEN 1 AND ?", (through_index,)
         ).fetchone()
-        if count != index:
-            raise StorageError(f"Gap in persisted log through index {index}: found {count} entries")
-        return True
+        if count != through_index:
+            raise StorageError(f"Gap in persisted log through index {through_index}: found {count} entries")
 
     def entries_from(self, index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]:
         _validate_log_integer(index, "log index")
@@ -826,6 +829,15 @@ class SQLiteStorage:
         with self._connection() as connection, connection:
             connection.execute("BEGIN")
             return _RaftLog(connection).progress()
+
+    def validated_progress(self) -> LogProgress:
+        """Read progress and require consecutive indexes through the observed tail."""
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN")
+            log = _RaftLog(connection)
+            progress = log.progress()
+            log.require_contiguous_prefix(progress.last_log_index)
+            return progress
 
     def auction_snapshot(self, auction_id: str) -> AuctionSnapshot:
         """Read a local auction and its applied index from one SQLite snapshot."""

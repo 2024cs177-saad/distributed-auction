@@ -85,6 +85,9 @@ class SQLiteReplication:
     def progress(self) -> LogProgress:
         return self._storage.progress()
 
+    def validated_progress(self) -> LogProgress:
+        return self._storage.validated_progress()
+
     def term_at(self, index: int) -> int | None:
         return self._storage.term_at(index)
 
