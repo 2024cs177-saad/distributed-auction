@@ -9,6 +9,7 @@ from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
 from src.contracts import Consensus, ReadBarrierResult, StorageError
 from src.election import RaftConsensus
+from tests.unit.fake_cluster import FakeCluster
 from tests.unit.observers import BackgroundCalls
 from tests.unit.real_time import SOON, RealTimeCluster, slow_first_save, wait_until
 
@@ -221,3 +222,22 @@ def test_reads_among_many_bids_never_miss_a_confirmed_bid() -> None:
         for answer in [pool.submit(client, number) for number in range(40)]:
             answer.result(30)
     calls.wait()
+
+
+@pytest.mark.parametrize(("seconds", "code"), [(0.05, OK), (0.1, RETRY), (0.15, RETRY)])
+def test_proof_after_the_deadline_does_not_count(seconds, code) -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    log = nodes.logs["n1"]
+    apply_committed = log.apply_committed
+
+    def slow_apply(index):
+        nodes.time += seconds
+        apply_committed(index)
+
+    log.apply_committed = slow_apply
+    nodes.time = 10.0
+    result = nodes.nodes["n1"].read_barrier(deadline=10.1)
+    assert result == ReadBarrierResult(code, applied_index=2 if code == OK else None)
+    assert log.progress().last_applied == 2
+    assert nodes.leaders() == ["n1"]

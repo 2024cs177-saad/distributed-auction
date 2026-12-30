@@ -259,22 +259,27 @@ class RaftConsensus:
 
             with self._log_errors_stop_node():
                 # 4. Entries may only be added after a matching earlier entry.
-                merged = self._replication.merge_entries(
-                    request.prev_log_index, request.prev_log_term, request.entries
-                )
-                if not merged.matched:
+                # An empty heartbeat only reads. Merging needs the write lock of the
+                # database, and could wait for it while entries are being applied.
+                previous = request.prev_log_index, request.prev_log_term
+                if request.entries:
+                    matched = self._replication.merge_entries(*previous, request.entries).matched
+                else:
+                    matched = self._replication.matches_prefix(*previous)
+                if not matched:
                     return cluster.AppendEntriesResponse(term=self._term, success=False)
 
                 # 5. Entries past the matched index are not confirmed by this leader.
+                match_index = request.prev_log_index + len(request.entries)
                 progress = self._replication.progress()
-                commit_index = min(request.leader_commit, merged.match_index)
+                commit_index = min(request.leader_commit, match_index)
                 if commit_index > progress.commit_index:
                     self._replication.advance_commit(commit_index)
 
             # 6. Success: the leader learns how much of its log is stored here. That
             # does not depend on applying, which is slow and happens in the background.
             response = cluster.AppendEntriesResponse(
-                term=self._term, success=True, match_index=merged.match_index
+                term=self._term, success=True, match_index=match_index
             )
             start_worker = (
                 max(commit_index, progress.commit_index) > progress.last_applied
@@ -347,7 +352,9 @@ class RaftConsensus:
                 result = self._replication.result_at(entry.log_index)
                 if result is None:
                     raise StorageError(f"applied entry {entry.log_index} has no result")
-                return result
+                if not self._is_too_late(deadline):  # Reading the result takes time too.
+                    return result
+                code = auction.RESULT_CODE_RETRY
             except StorageError as error:
                 code = self._uncertain_after(error)
         return auction.ClientResult(
@@ -373,14 +380,20 @@ class RaftConsensus:
     def _add_and_wait(
         self, entry: cluster.LogEntry, deadline: float
     ) -> auction.ResultCode.ValueType:
-        """OK only if exactly this entry was applied. Call without the lock."""
+        """OK only if exactly this entry was applied in time. Call without the lock."""
         code = self._propose(entry, deadline=deadline)
         if code != auction.RESULT_CODE_OK:
             return code
         try:
-            return self._wait_until_applied(entry, deadline)
+            code = self._wait_until_applied(entry, deadline)
         except StorageError as error:
             return self._uncertain_after(error)
+        if code == auction.RESULT_CODE_OK and self._is_too_late(deadline):
+            return auction.RESULT_CODE_RETRY  # The caller has stopped waiting for it.
+        return code
+
+    def _is_too_late(self, deadline: float) -> bool:
+        return self._now() >= deadline
 
     def _uncertain_after(self, error: StorageError) -> auction.ResultCode.ValueType:
         """Stop this node, so that one with a working disk can take over."""

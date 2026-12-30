@@ -9,6 +9,7 @@ import pytest
 from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
 from src.contracts import LogProgress, StorageError
+from tests.unit.fake_cluster import FakeCluster
 from tests.unit.observers import BackgroundCalls
 from tests.unit.real_time import SOON, RealTimeCluster, wait_until
 
@@ -266,3 +267,50 @@ def test_many_clients_at_once_each_get_their_own_result() -> None:
     assert len(set(indexes)) == len(names)
     entries = nodes.logs["n1"].entries_from(1, limit=1000)
     assert [entries[index - 1].bid.request_id for index in indexes] == names
+
+
+def takes(nodes: FakeCluster, method: str, seconds: float) -> None:
+    """From now on, this method of n1's log needs so much time on the clock of the test."""
+    log = nodes.logs["n1"]
+    original = getattr(log, method)
+
+    def slow(*args):
+        nodes.time += seconds
+        return original(*args)
+
+    setattr(log, method, slow)
+
+
+@pytest.mark.parametrize("slow", ["apply_committed", "result_at"])
+@pytest.mark.parametrize(("seconds", "code"), [(0.05, OK), (0.1, RETRY), (0.15, RETRY)])
+def test_result_after_the_deadline_is_not_returned(slow, seconds, code) -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    takes(nodes, slow, seconds)
+    start = nodes.time = 10.0
+    late = nodes.nodes["n1"].submit(bid("mine"), deadline=start + 0.1)
+    assert late.code == code
+    assert late.HasField("committed_log_index") == (code == OK)
+    assert nodes.leaders() == ["n1"]  # Being slow is not a storage failure.
+    # The entry stays committed, with its own result for a retry with the same request ID.
+    stored = nodes.logs["n1"].result_at(2)
+    assert (stored.code, stored.request_id) == (OK, "mine")
+
+
+def test_late_result_is_not_returned_after_leadership_ended_either() -> None:
+    nodes = FakeCluster()
+    nodes.time_out("n1")
+    node, log = nodes.nodes["n1"], nodes.logs["n1"]
+    apply_committed, term_at = log.apply_committed, log.term_at
+
+    def apply_then_lose_leadership(index):
+        apply_committed(index)
+        node.handle_request_vote(cluster.RequestVoteRequest(term=5, candidate_id="n2"))
+        takes(nodes, "term_at", 0.15)  # Checking what was really applied is slow.
+
+    log.apply_committed = apply_then_lose_leadership
+    nodes.time = 10.0
+    result = node.submit(bid(), deadline=10.1)
+    assert log.term_at is not term_at and nodes.time >= 10.1
+    assert log.progress().last_applied == 2
+    assert result == auction.ClientResult(code=RETRY, request_id="bid")
