@@ -1,7 +1,7 @@
 """Owner: Zayyan.
 
-Raft-style consensus for one node. Voting, elections, heartbeats, copying the
-log and committing work so far; the leader does not accept client proposals yet.
+Raft-style consensus for one node: voting, elections, heartbeats, copying the
+log, committing, and client commands. Safe reads (read_barrier) do not work yet.
 """
 
 from collections.abc import Callable, Iterator, Sequence
@@ -20,6 +20,7 @@ from src.contracts import (
     HardState,
     HardStateStore,
     LogicalClock,
+    Mutation,
     PeerTransport,
     Replication,
     StorageError,
@@ -47,6 +48,19 @@ _MAX_UNAPPLIED_ENTRIES = 40
 
 # Far more than a real command needs. One that never fits in a message would block the log.
 _MAX_COMMAND_BYTES = 64_000
+
+# Apply at most this many entries before telling the callers that wait for them.
+_MAX_APPLY_BATCH = 10
+
+# Waiting callers look again after this many seconds, even if nothing woke them.
+_MAX_WAIT = 60.0
+
+# The field of a log entry for each type of client command.
+_COMMAND_FIELDS = {
+    auction.CreateRequest: "create",
+    auction.BidRequest: "bid",
+    auction.CloseRequest: "close",
+}
 
 Task = Callable[[], None]
 
@@ -134,6 +148,8 @@ class RaftConsensus:
         # Wakes waiting callers after entries were added or applied, or leadership ended.
         self._changed = threading.Condition(self._lock)
         self._groups_added = 0  # Tells a sender that entries came after it read the log.
+        # The last entry known to be applied, so that waiting callers need no disk read.
+        self._applied_index = 0
         self._applying = False  # Only one worker may apply entries at a time.
         self._next_apply = -math.inf
         self._monitor.reset_election_deadline(self._now())
@@ -309,6 +325,65 @@ class RaftConsensus:
         if request.last_log_term > request.term:
             raise ValueError("last_log_term cannot be newer than the candidate's term")
 
+    def submit(self, command: Mutation, *, deadline: float) -> auction.ClientResult:
+        """Run a client command on the whole cluster and return its stored result.
+
+        NOT_LEADER means that the command was not added. NO_QUORUM and RETRY mean that
+        its outcome is unknown: it may still be applied later. The client must then try
+        again with the same request ID. Raises ValueError for a malformed command.
+        """
+        field = _COMMAND_FIELDS.get(type(command))
+        if field is None:
+            raise ValueError(f"not a client command: {type(command).__name__}")
+        entry = cluster.LogEntry(**{field: command})  # A copy, so the caller may reuse it.
+        try:
+            code = self._propose(entry, deadline=deadline)
+            if code == auction.RESULT_CODE_OK:
+                code = self._wait_until_applied(entry, deadline)
+            if code == auction.RESULT_CODE_OK:
+                result = self._replication.result_at(entry.log_index)
+                if result is None:
+                    raise StorageError(f"applied entry {entry.log_index} has no result")
+                return result
+        except StorageError as error:
+            with self._lock:
+                self._stop_after_log_error(error)
+            code = auction.RESULT_CODE_RETRY
+        return auction.ClientResult(
+            code=code,
+            request_id=getattr(entry, field).request_id,
+            known_leader_id=self._other_leader(),
+        )
+
+    def _other_leader(self) -> str | None:
+        leader_id = self.leader_id()
+        return leader_id if leader_id != self._node_id else None
+
+    def _wait_until_applied(
+        self, entry: cluster.LogEntry, deadline: float
+    ) -> auction.ResultCode.ValueType:
+        """OK only if exactly this entry was applied. Call without the lock."""
+        with self._lock:
+            while True:
+                leads = self._role == auction.NODE_ROLE_LEADER and self._term == entry.term
+                applied = self._applied_index >= entry.log_index
+                if applied or not leads or not self._wait_for_change(deadline):
+                    break
+        if applied and leads:
+            return auction.RESULT_CODE_OK  # Nobody can replace an entry of the leader.
+
+        # Another leader may have replaced the entry, so check what was really applied.
+        progress = self._replication.progress()
+        if progress.last_applied >= entry.log_index:
+            term = self._replication.term_at(entry.log_index)
+            if term is None:
+                raise StorageError(f"applied entry {entry.log_index} is missing")
+            if term == entry.term:
+                return auction.RESULT_CODE_OK
+        if leads and progress.commit_index < entry.log_index:
+            return auction.RESULT_CODE_NO_QUORUM
+        return auction.RESULT_CODE_RETRY
+
     def _propose(
         self, entry: cluster.LogEntry, *, deadline: float
     ) -> auction.ResultCode.ValueType:
@@ -319,6 +394,8 @@ class RaftConsensus:
         that it was not added. RETRY means that saving failed, so it may be in the log.
         """
         self._validate_proposal(entry)
+        if math.isnan(deadline):
+            raise ValueError("the deadline is not a number")
         proposal = _Proposal(entry, deadline)
         with self._proposals_lock:
             self._proposals.append(proposal)
@@ -541,13 +618,17 @@ class RaftConsensus:
         try:
             while True:
                 with self._lock:
-                    self._changed.notify_all()  # The last round made room for new entries.
                     progress = self._replication.progress()
+                    # The last round has results for waiting callers and room for new entries.
+                    self._applied_index = progress.last_applied
+                    self._changed.notify_all()
                     if progress.last_applied >= progress.commit_index:
                         # Still under the lock, so a new commit cannot be overlooked.
                         self._applying = False
                         return
-                self._replication.apply_committed(progress.commit_index)
+                self._replication.apply_committed(
+                    min(progress.commit_index, progress.last_applied + _MAX_APPLY_BATCH)
+                )
         except Exception as error:  # The state machine may raise anything.
             logger.exception("%s could not apply its committed entries", self._node_id)
             with self._lock:
@@ -635,8 +716,16 @@ class RaftConsensus:
             return self._reserve_senders(now, all_followers=True)
         # Adding may have ended leadership, and then nothing would wake this caller again.
         if proposal.code is None and self._role == auction.NODE_ROLE_LEADER:
-            self._changed.wait(proposal.deadline - now)  # Releases the lock meanwhile.
+            self._wait_for_change(proposal.deadline)
         return {}
+
+    def _wait_for_change(self, deadline: float) -> bool:
+        """Release the lock until something changed. False if the deadline has passed."""
+        remaining = deadline - self._now()
+        if remaining <= 0:
+            return False
+        self._changed.wait(min(remaining, _MAX_WAIT))
+        return True
 
     def _give_up(self, proposal: _Proposal, code: auction.ResultCode.ValueType) -> None:
         proposal.code = code
