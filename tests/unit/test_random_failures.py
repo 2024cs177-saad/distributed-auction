@@ -129,7 +129,7 @@ class RandomCluster(FakeCluster):
         events = (
             (40, self.run_timer),
             (40, self.run_held_call),
-            (12, self.add_bid),
+            (12, self.add_entry),
             (2, lambda node_id: self.monitors[node_id].expire()),
             (1.5, self.restart),
             (1.5, self.break_link),
@@ -151,14 +151,16 @@ class RandomCluster(FakeCluster):
         if self.held_calls:
             self.held_calls.pop(self.random.randrange(len(self.held_calls)))()
 
-    def add_bid(self, _: str) -> None:
-        """Every leader accepts a bid, also one that was already replaced."""
+    def add_entry(self, _: str) -> None:
+        """Every leader accepts entries, also one that was already replaced."""
         for node_id in self.leaders():
             progress = self.logs[node_id].progress()
             if progress.last_log_index - progress.last_applied >= _MAX_UNAPPLIED_ENTRIES:
                 continue  # It would wait for room, but this test has only one thread.
-            bid = auction.BidRequest(request_id=f"{node_id}-{self.time}")
-            entry = cluster.LogEntry(bid=bid)
+            entry = cluster.LogEntry(no_op=cluster.NoOp())  # What a safe read adds.
+            if self.random.random() < 0.8:
+                bid = auction.BidRequest(request_id=f"{node_id}-{self.time}")
+                entry = cluster.LogEntry(bid=bid)
             self.nodes[node_id]._propose(entry, deadline=self.time + 1)
 
     def break_link(self, node_id: str) -> None:

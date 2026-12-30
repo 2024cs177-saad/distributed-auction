@@ -1,7 +1,7 @@
 """Owner: Zayyan.
 
 Raft-style consensus for one node: voting, elections, heartbeats, copying the
-log, committing, and client commands. Safe reads (read_barrier) do not work yet.
+log, committing, client commands and safe reads.
 """
 
 from collections.abc import Callable, Iterator, Sequence
@@ -22,6 +22,7 @@ from src.contracts import (
     LogicalClock,
     Mutation,
     PeerTransport,
+    ReadBarrierResult,
     Replication,
     StorageError,
     TransportError,
@@ -336,24 +337,52 @@ class RaftConsensus:
         if field is None:
             raise ValueError(f"not a client command: {type(command).__name__}")
         entry = cluster.LogEntry(**{field: command})  # A copy, so the caller may reuse it.
-        try:
-            code = self._propose(entry, deadline=deadline)
-            if code == auction.RESULT_CODE_OK:
-                code = self._wait_until_applied(entry, deadline)
-            if code == auction.RESULT_CODE_OK:
+        code = self._add_and_wait(entry, deadline)
+        if code == auction.RESULT_CODE_OK:
+            try:
                 result = self._replication.result_at(entry.log_index)
                 if result is None:
                     raise StorageError(f"applied entry {entry.log_index} has no result")
                 return result
-        except StorageError as error:
-            with self._lock:
-                self._stop_after_log_error(error)
-            code = auction.RESULT_CODE_RETRY
+            except StorageError as error:
+                code = self._uncertain_after(error)
         return auction.ClientResult(
             code=code,
             request_id=getattr(entry, field).request_id,
             known_leader_id=self._other_leader(),
         )
+
+    def read_barrier(self, *, deadline: float) -> ReadBarrierResult:
+        """Call this before reading auction data, so that a read never returns old data.
+
+        OK means that this node still led after the call began, and that it has applied
+        everything that was committed before. The caller must then read local data with
+        at least `applied_index` applied. With any other code it must not read at all.
+        """
+        # Only a leader with a majority can commit a new entry, so an old leader fails.
+        entry = cluster.LogEntry(no_op=cluster.NoOp())
+        code = self._add_and_wait(entry, deadline)
+        if code == auction.RESULT_CODE_OK:
+            return ReadBarrierResult(code, applied_index=entry.log_index)
+        return ReadBarrierResult(code, known_leader_id=self._other_leader())
+
+    def _add_and_wait(
+        self, entry: cluster.LogEntry, deadline: float
+    ) -> auction.ResultCode.ValueType:
+        """OK only if exactly this entry was applied. Call without the lock."""
+        code = self._propose(entry, deadline=deadline)
+        if code != auction.RESULT_CODE_OK:
+            return code
+        try:
+            return self._wait_until_applied(entry, deadline)
+        except StorageError as error:
+            return self._uncertain_after(error)
+
+    def _uncertain_after(self, error: StorageError) -> auction.ResultCode.ValueType:
+        """Stop this node, so that one with a working disk can take over."""
+        with self._lock:
+            self._stop_after_log_error(error)
+        return auction.RESULT_CODE_RETRY
 
     def _other_leader(self) -> str | None:
         leader_id = self.leader_id()
@@ -362,7 +391,6 @@ class RaftConsensus:
     def _wait_until_applied(
         self, entry: cluster.LogEntry, deadline: float
     ) -> auction.ResultCode.ValueType:
-        """OK only if exactly this entry was applied. Call without the lock."""
         with self._lock:
             while True:
                 leads = self._role == auction.NODE_ROLE_LEADER and self._term == entry.term
@@ -736,12 +764,14 @@ class RaftConsensus:
     def _add_proposals(self, now: float) -> bool:
         """Save as many waiting entries as there is room for. False if none was saved."""
         group: list[_Proposal] = []
+        same_no_op: list[_Proposal] = []
         code = auction.RESULT_CODE_RETRY
         try:
             with self._log_errors_stop_node():
                 progress = self._replication.progress()
                 unapplied = progress.last_log_index - progress.last_applied
-                group = self._take_proposals(_MAX_UNAPPLIED_ENTRIES - unapplied, now)
+                room = _MAX_UNAPPLIED_ENTRIES - unapplied
+                group, same_no_op = self._take_proposals(room, now)
                 if not group:
                     return False
                 for index, proposal in enumerate(group, start=progress.last_log_index + 1):
@@ -761,19 +791,40 @@ class RaftConsensus:
             pass  # The node has stopped leading, and the error is already in its log.
         finally:
             # Also after an unexpected error, so that nobody waits for a lost entry.
-            for proposal in group:
+            for proposal in same_no_op:
+                proposal.entry.CopyFrom(self._no_op_in(group))
+            for proposal in group + same_no_op:
                 proposal.code = code
             self._changed.notify_all()
         return code == auction.RESULT_CODE_OK
 
-    def _take_proposals(self, room: int, now: float) -> list[_Proposal]:
-        """Take the oldest entries, but leave expired ones for their callers to remove."""
+    def _take_proposals(
+        self, room: int, now: float
+    ) -> tuple[list[_Proposal], list[_Proposal]]:
+        """Take the oldest entries, but leave expired ones for their callers to remove.
+
+        All no-ops that wait now can share the first one, as it is added after all of them
+        arrived. They are returned separately, and take no room in the log.
+        """
+        group: list[_Proposal] = []
+        same_no_op: list[_Proposal] = []
         with self._proposals_lock:
-            valid = [proposal for proposal in self._proposals if now < proposal.deadline]
-            group = valid[: max(0, room)]
-            taken = set(map(id, group))
-            self._proposals = [p for p in self._proposals if id(p) not in taken]
-        return group
+            left = []
+            for proposal in self._proposals:
+                if now >= proposal.deadline:
+                    left.append(proposal)
+                elif proposal.entry.HasField("no_op") and self._no_op_in(group) is not None:
+                    same_no_op.append(proposal)
+                elif len(group) < room:
+                    group.append(proposal)
+                else:
+                    left.append(proposal)
+            self._proposals = left
+        return group, same_no_op
+
+    @staticmethod
+    def _no_op_in(group: list[_Proposal]) -> cluster.LogEntry | None:
+        return next((p.entry for p in group if p.entry.HasField("no_op")), None)
 
     def _reserve_senders(
         self, now: float, *, all_followers: bool = False

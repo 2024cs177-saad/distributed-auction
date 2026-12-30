@@ -1,6 +1,7 @@
 """A fake cluster for tests in which callers in other threads really wait."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
+import threading
 import time
 
 from proto import cluster_pb2 as cluster
@@ -49,3 +50,20 @@ def wait_until(condition) -> None:
     while not condition():
         assert time.monotonic() < end, "took too long"
         time.sleep(0.001)
+
+
+def slow_first_save(nodes: RealTimeCluster, outcome=None) -> tuple[threading.Event, list[int]]:
+    """The first save of the leader waits for the event. Records the size of every group."""
+    log, go_on, groups = nodes.logs["n1"], threading.Event(), []
+    merge = log.merge_entries
+
+    def merge_entries(prev_index, prev_term, entries):
+        groups.append(len(entries))
+        if len(groups) == 1:
+            assert go_on.wait(SOON)
+        if outcome is not None and len(groups) > 1:
+            return outcome(merge, prev_index, prev_term, entries)
+        return merge(prev_index, prev_term, entries)
+
+    log.merge_entries = merge_entries
+    return go_on, groups

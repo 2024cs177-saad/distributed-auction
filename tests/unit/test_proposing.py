@@ -1,7 +1,5 @@
 """Waiting entries are saved together, with a limit, and every caller gets an answer."""
 
-import threading
-
 import pytest
 
 from proto import auction_pb2 as auction
@@ -9,7 +7,13 @@ from proto import cluster_pb2 as cluster
 from src import election
 from src.contracts import LogProgress, StorageError
 from tests.unit.fake_cluster import FakeCluster
-from tests.unit.real_time import SOON, Callers, RealTimeCluster, wait_until
+from tests.unit.real_time import (
+    SOON,
+    Callers,
+    RealTimeCluster,
+    slow_first_save,
+    wait_until,
+)
 
 OK = auction.RESULT_CODE_OK
 NOT_LEADER = auction.RESULT_CODE_NOT_LEADER
@@ -87,23 +91,6 @@ def test_bad_entry_is_refused_before_it_joins_a_group(nodes, entry) -> None:
     assert nodes.logs["n1"].progress().last_log_index == 1
     assert nodes.nodes["n1"]._proposals == []
     assert nodes.leaders() == ["n1"]
-
-
-def slow_first_save(nodes: RealTimeCluster, outcome=None) -> tuple[threading.Event, list[int]]:
-    """The first save of the leader waits for the event. Records the size of every group."""
-    log, go_on, groups = nodes.logs["n1"], threading.Event(), []
-    merge = log.merge_entries
-
-    def merge_entries(prev_index, prev_term, entries):
-        groups.append(len(entries))
-        if len(groups) == 1:
-            assert go_on.wait(SOON)
-        if outcome is not None and len(groups) > 1:
-            return outcome(merge, prev_index, prev_term, entries)
-        return merge(prev_index, prev_term, entries)
-
-    log.merge_entries = merge_entries
-    return go_on, groups
 
 
 def test_entries_that_arrive_during_a_save_are_saved_together(nodes) -> None:
