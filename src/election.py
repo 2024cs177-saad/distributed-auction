@@ -34,6 +34,9 @@ _MAX_COUNTER = 2**63 - 1
 # How many entries to read at a time when checking the whole log.
 _LOG_CHECK_BATCH = 200
 
+# Seconds to wait before trying again to apply an entry that could not be applied.
+_APPLY_RETRY_DELAY = 1.0
+
 Task = Callable[[], None]
 
 
@@ -44,8 +47,9 @@ def _start_thread(task: Task) -> None:
 class RaftConsensus:
     """Decides this node's role and votes. One lock guards every state change.
 
-    Peer calls run through `run_in_background`, never while the lock is held, so
-    a slow or dead peer cannot block the timer loop or incoming requests.
+    Peer calls and applying entries run through `run_in_background`, never while the
+    lock is held, so a slow or dead peer or many new bids cannot block the timer loop
+    or incoming requests.
     """
 
     def __init__(
@@ -98,6 +102,8 @@ class RaftConsensus:
         self._next_index: dict[str, int] = {}
         self._match_index: dict[str, int] = {}
         self._next_heartbeat = -math.inf
+        self._applying = False  # Only one worker may apply entries at a time.
+        self._next_apply = -math.inf
         self._monitor.reset_election_deadline(self._now())
 
     def leader_id(self) -> str | None:
@@ -209,15 +215,23 @@ class RaftConsensus:
                     return cluster.AppendEntriesResponse(term=self._term, success=False)
 
                 # 5. Entries past the matched index are not confirmed by this leader.
+                progress = self._replication.progress()
                 commit_index = min(request.leader_commit, merged.match_index)
-                if commit_index > self._replication.progress().last_applied:
+                if commit_index > progress.commit_index:
                     self._replication.advance_commit(commit_index)
-                    self._replication.apply_committed(commit_index)
 
-            # 6. Success: the leader learns how much of its log is stored here.
-            return cluster.AppendEntriesResponse(
+            # 6. Success: the leader learns how much of its log is stored here. That
+            # does not depend on applying, which is slow and happens in the background.
+            response = cluster.AppendEntriesResponse(
                 term=self._term, success=True, match_index=merged.match_index
             )
+            start_worker = (
+                max(commit_index, progress.commit_index) > progress.last_applied
+                and self._reserve_applying()
+            )
+        if start_worker:
+            self._start_applying()
+        return response
 
     def _validate_append_request(self, request: cluster.AppendEntriesRequest) -> None:
         if request.leader_id not in self._peer_ids:
@@ -321,6 +335,37 @@ class RaftConsensus:
         except StorageError:
             logger.exception("could not save state after a heartbeat reply from %s", peer_id)
 
+    def _start_applying(self) -> None:
+        """Call this without the lock, after _reserve_applying() returned True."""
+        try:
+            self._run_in_background(self._apply_committed_entries)
+        except RuntimeError:  # The computer has no thread left; the next message retries.
+            logger.exception("%s could not start applying entries", self._node_id)
+            with self._lock:
+                self._applying = False
+
+    def _apply_committed_entries(self) -> None:
+        """Runs in the background until every committed entry is applied.
+
+        Committed entries never change, so applying them needs no lock. Votes and
+        heartbeats continue meanwhile, and may commit more entries for the next round.
+        """
+        try:
+            while True:
+                with self._lock:
+                    progress = self._replication.progress()
+                    if progress.last_applied >= progress.commit_index:
+                        # Still under the lock, so a new commit cannot be overlooked.
+                        self._applying = False
+                        return
+                self._replication.apply_committed(progress.commit_index)
+        except Exception as error:  # The state machine may raise anything.
+            logger.exception("%s could not apply its committed entries", self._node_id)
+            with self._lock:
+                self._applying = False
+                self._next_apply = self._now() + _APPLY_RETRY_DELAY
+                self._stop_after_log_error(error)
+
     def _is_still(self, role: auction.NodeRole.ValueType, term: int) -> bool:
         """Check just before sending, as things may change after a call is scheduled."""
         with self._lock:
@@ -390,6 +435,13 @@ class RaftConsensus:
             leader_commit=self._replication.progress().commit_index,
         )
 
+    def _reserve_applying(self) -> bool:
+        """True if the caller must start the worker once it has released the lock."""
+        if self._applying or self._now() < self._next_apply:
+            return False
+        self._applying = True
+        return True
+
     def _adopt_term(self, term: int) -> None:
         """Move to a higher term as a follower with no vote and no known leader."""
         self._save_hard_state(term, None)
@@ -451,11 +503,14 @@ class RaftConsensus:
         try:
             yield
         except StorageError as error:
-            self._step_down()
-            if not self._log_failed:  # Log once, not on every retry.
-                logger.error("%s stopped: its log failed: %s", self._node_id, error)
-            self._log_failed = True
+            self._stop_after_log_error(error)
             raise
+
+    def _stop_after_log_error(self, error: Exception) -> None:
+        self._step_down()
+        if not self._log_failed:  # Log once, not on every retry.
+            logger.error("%s stopped: its log failed: %s", self._node_id, error)
+        self._log_failed = True
 
     def _check_whole_log(self) -> None:
         """Continue only if every entry can be read, in order and without a gap."""
