@@ -12,6 +12,7 @@ from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
 from src.contracts import LogProgress, StorageError
 from src.storage import SQLiteStorage, _RaftLog
+from tests.integration.storage_scenarios import ScriptedMachine
 
 
 @pytest.fixture
@@ -42,11 +43,12 @@ def populated(storage: SQLiteStorage) -> SQLiteStorage:
 
 def test_empty_progress_does_not_write(storage: SQLiteStorage, path: Path) -> None:
     # A reader does not require a write lock, even when a separate writer holds one.
+    no_wait = SQLiteStorage.open(path, timeout_seconds=0)
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         assert storage.progress() == LogProgress(0, 0, 0, 0)
         assert storage.validated_progress() == LogProgress(0, 0, 0, 0)
-    storage.advance_commit(0)
+        no_wait.advance_commit(0)
     assert SQLiteStorage.open(path).progress() == LogProgress(0, 0, 0, 0)
 
 
@@ -129,6 +131,49 @@ def test_delayed_and_repeated_commit_requests_are_no_ops(
     assert SQLiteStorage.open(path).progress() == expected
 
 
+def test_satisfied_commit_targets_do_not_acquire_the_writer(
+    populated: SQLiteStorage, path: Path,
+) -> None:
+    populated.advance_commit(5)
+    no_wait = SQLiteStorage.open(path, timeout_seconds=0)
+    expected = LogProgress(7, 2, 5, 0)
+
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        no_wait.advance_commit(5)
+        no_wait.advance_commit(3)
+        assert no_wait.progress() == expected
+
+    assert SQLiteStorage.open(path).progress() == expected
+
+
+def test_busy_commit_retry_is_durable_and_does_not_reapply_entries(path: Path) -> None:
+    storage = SQLiteStorage.create(path, timeout_seconds=0)
+    storage.append_entries((entry(1), entry(2)))
+    storage.advance_commit(1)
+    applied = []
+    machine = ScriptedMachine(lambda log_entry, _: applied.append(log_entry.log_index))
+    assert storage.apply_next_committed(machine) == 1
+
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        # This uncommitted watermark must not allow a read-only success.
+        writer.execute("UPDATE replication_progress SET commit_index = 2")
+        with pytest.raises(StorageError) as caught:
+            storage.advance_commit(2)
+        assert isinstance(caught.value.__cause__, sqlite3.Error)
+        assert caught.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert storage.progress() == LogProgress(2, 1, 1, 1)
+
+    storage.advance_commit(2)
+    reopened = SQLiteStorage.open(path)
+    assert reopened.progress() == LogProgress(2, 1, 2, 1)
+    assert reopened.apply_next_committed(machine) == 2
+    reopened.advance_commit(2)
+    assert reopened.apply_next_committed(machine) is None
+    assert applied == [1, 2]
+
+
 def test_missing_progress_is_not_recreated(populated: SQLiteStorage, path: Path) -> None:
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("DELETE FROM replication_progress")
@@ -191,14 +236,22 @@ def test_failed_durable_commit_rolls_back_and_releases_writer_lock(
 ) -> None:
     populated.advance_commit(2)
     connect = sqlite3.connect
-
-    def authorize(action: int, argument: str | None, *_: object) -> int:
-        if action == sqlite3.SQLITE_TRANSACTION and argument == "COMMIT":
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
+    denied_commits = []
 
     def deny_commit(*args, **kwargs) -> sqlite3.Connection:
         conn = connect(*args, **kwargs)
+        updating = False
+
+        def authorize(action: int, argument: str | None, column: str | None, *_: object) -> int:
+            nonlocal updating
+            if action == sqlite3.SQLITE_UPDATE and (argument, column) == ("replication_progress", "commit_index"):
+                updating = True
+            # Allow the preliminary read to finish; fail the actual writer COMMIT.
+            if updating and action == sqlite3.SQLITE_TRANSACTION and argument == "COMMIT":
+                denied_commits.append(argument)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
         conn.set_authorizer(authorize)
         return conn
 
@@ -207,6 +260,7 @@ def test_failed_durable_commit_rolls_back_and_releases_writer_lock(
         with pytest.raises(StorageError) as caught:
             populated.advance_commit(5)
     assert isinstance(caught.value.__cause__, sqlite3.Error)
+    assert denied_commits == ["COMMIT"]
 
     reopened = SQLiteStorage.open(path, timeout_seconds=0)
     assert reopened.progress() == LogProgress(7, 2, 2, 0)
@@ -255,6 +309,38 @@ def test_concurrent_advances_never_overwrite_the_higher_commit(populated: SQLite
     with ThreadPoolExecutor(max_workers=2) as executor:
         assert list(executor.map(advance, (4, 6))) == [None, None]
     assert populated.progress() == LogProgress(7, 2, 6, 0)
+
+
+def test_commit_rechecks_watermark_after_another_writer_advances(
+    populated: SQLiteStorage, path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = SQLiteStorage.open(path)
+    original_writer = populated.log_write_transaction
+
+    def after_concurrent_commit():
+        other.advance_commit(6)
+        return original_writer()
+
+    monkeypatch.setattr(populated, "log_write_transaction", after_concurrent_commit)
+    populated.advance_commit(4)
+    assert other.progress() == LogProgress(7, 2, 6, 0)
+
+
+def test_commit_rechecks_tail_after_another_writer_truncates(
+    populated: SQLiteStorage, path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    populated.advance_commit(3)
+    other = SQLiteStorage.open(path)
+    original_writer = populated.log_write_transaction
+
+    def after_suffix_truncation():
+        other.truncate_suffix(6)
+        return original_writer()
+
+    monkeypatch.setattr(populated, "log_write_transaction", after_suffix_truncation)
+    with pytest.raises(ValueError, match="tail"):
+        populated.advance_commit(6)
+    assert other.progress() == LogProgress(5, 2, 3, 0)
 
 
 @pytest.mark.parametrize("action", ["truncate", "replace"])

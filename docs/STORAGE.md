@@ -120,6 +120,8 @@ flowchart LR
 
 With tail 8, commit index 6 and applied index 3, only entries 4–6 are pending application. The tail is read from the log rather than stored twice. A valid delayed or repeated `advance_commit()` request is a no-op after validating persisted progress; an index beyond the tail is rejected. Appending does not commit, and advancing commitment does not apply.
 
+Standalone `advance_commit()` reads and validates the tail and watermarks in one SQLite read snapshot. If the target is already satisfied, it returns without acquiring the writer: durable commitment cannot decrease through supported storage operations. Otherwise it closes the read transaction and starts a separate writer transaction, which rechecks progress and tail before updating. Another writer may have advanced commitment or shortened the uncommitted suffix in between. A genuine advance still waits for SQLite's single writer and returns only after a successful commit. This avoids contention for satisfied targets, not for updates that must acquire the writer.
+
 ## 8. Auction state
 
 The auction table holds the latest **applied** snapshot. Auction IDs are exact strings; prices and bids are positive whole LKR, not floating-point values. The SQLite status labels `OPEN` and `CLOSED` map to the existing protobuf enum values. Before any accepted bid, the three highest-bid columns are NULL and the corresponding protobuf fields are absent. Once a bid is stored, the full UUID and display name accompany the amount. Two bidders can share a name without sharing an identity.
@@ -230,7 +232,7 @@ All methods below are on `SQLiteStorage`. Unless stated otherwise, missing or co
 | `log_write_transaction()` | Context manager yielding transaction-scoped log reads, writes and progress operations | Use the handle only inside an active context; acknowledge only after successful exit. No standalone writes or network I/O inside it |
 | `progress()` | Return coherent `LogProgress` without a continuity scan | Progress invariant and singleton must be valid |
 | `validated_progress()` | Return coherent `LogProgress` and check index continuity through its tail in the same snapshot | Gaps, invalid metadata, and read failures raise `StorageError` |
-| `advance_commit(through_index)` | Persist caller-authorized watermark; return `None` | Nonnegative index within the stored tail; valid lower/equal targets are no-ops |
+| `advance_commit(through_index)` | Persist caller-authorized watermark; return `None` | Nonnegative index within the stored tail; valid lower/equal targets need no writer in the standalone call |
 | `apply_next_committed(state_machine)` | Return the applied index, or `None` if no work | Valid next committed entry and compliant callback; callback failures propagate and abort |
 | `auction_snapshot(auction_id)` | Return `AuctionSnapshot(auction_or_none, applied_index)` | Nonblank auction ID; no authority or quorum guarantee |
 | `recorded_request(request_id)` | Return applied original `RecordedRequest` or `None` | Nonblank request ID; invalid progress, a broken linked record, or an original index above `last_applied` is an error |

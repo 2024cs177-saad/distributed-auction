@@ -905,6 +905,12 @@ class SQLiteStorage:
 
     def advance_commit(self, through_index: int) -> None:
         """Durably advance the local commit watermark; ignore valid stale or repeated indexes."""
+        _validate_log_integer(through_index, "commit index", minimum=0)
+        # Durable commitment cannot decrease, so a read snapshot can establish a no-op.
+        if through_index <= self.progress().commit_index:
+            return
+
+        # A concurrent writer may have advanced commitment or changed the tail.
         with self.log_write_transaction() as log:
             log.advance_commit(through_index)
 
