@@ -1,8 +1,8 @@
 """Owner: Zayyan.
 
-Raft-style consensus for one node. Voting, elections, heartbeats and the
-follower side of log replication work so far; the leader does not send log
-entries or accept client proposals yet.
+Raft-style consensus for one node. Voting, elections, heartbeats and copying
+the log to followers work so far; the leader does not commit entries or accept
+client proposals yet.
 """
 
 from collections.abc import Callable, Iterator, Sequence
@@ -33,6 +33,10 @@ _MAX_COUNTER = 2**63 - 1
 
 # How many entries to read at a time when checking the whole log.
 _LOG_CHECK_BATCH = 200
+
+# Limits for one message, so that it fits in the RPC deadline and in gRPC's 4 MB limit.
+_MAX_BATCH_ENTRIES = 100
+_MAX_BATCH_BYTES = 1_000_000
 
 # Seconds to wait before trying again to apply an entry that could not be applied.
 _APPLY_RETRY_DELAY = 1.0
@@ -101,7 +105,12 @@ class RaftConsensus:
         # Leader only: the next entry to send, and the last entry known to be copied.
         self._next_index: dict[str, int] = {}
         self._match_index: dict[str, int] = {}
-        self._next_heartbeat = -math.inf
+        # Followers whose log did not match yet, with the size of the last step back.
+        # They get no entries until it matches.
+        self._searching: dict[str, int] = {}
+        # The one worker that may send to each follower. Losing leadership clears it.
+        self._senders: dict[str, object] = {}
+        self._next_heartbeat: dict[str, float] = {}
         self._applying = False  # Only one worker may apply entries at a time.
         self._next_apply = -math.inf
         self._monitor.reset_election_deadline(self._now())
@@ -133,19 +142,21 @@ class RaftConsensus:
         with self._lock:
             self._require_working_storage()
             if self._role == auction.NODE_ROLE_LEADER:
-                if now < self._next_heartbeat:
-                    return
-                self._next_heartbeat = now + self._heartbeat_interval
-                send = self._send_heartbeat
-                with self._log_errors_stop_node():
-                    requests = {peer: self._heartbeat_for(peer) for peer in self._peer_ids}
+                senders = self._reserve_senders(now)
+                request = None
             elif self._monitor.election_timeout_expired(now):
-                send = self._ask_for_vote
-                requests = dict.fromkeys(self._peer_ids, self._start_election(now))
+                senders = {}
+                request = self._start_election(now)
             else:
                 return
-        for peer_id, request in requests.items():
-            self._run_in_background(partial(send, peer_id, request))
+        for peer_id, sender in senders.items():
+            self._start_or_undo(
+                partial(self._send_entries, peer_id, sender),
+                undo=partial(self._release_sender, peer_id, sender),
+            )
+        if request is not None:
+            for peer_id in self._peer_ids:
+                self._start_or_undo(partial(self._ask_for_vote, peer_id, request))
 
     def handle_request_vote(
         self, request: cluster.RequestVoteRequest
@@ -230,7 +241,7 @@ class RaftConsensus:
                 and self._reserve_applying()
             )
         if start_worker:
-            self._start_applying()
+            self._start_or_undo(self._apply_committed_entries, undo=self._release_applying)
         return response
 
     def _validate_append_request(self, request: cluster.AppendEntriesRequest) -> None:
@@ -317,32 +328,106 @@ class RaftConsensus:
         # Announce the new leader now, before another node's timer runs out.
         self.on_timer(self._now())
 
-    def _send_heartbeat(self, peer_id: str, request: cluster.AppendEntriesRequest) -> None:
-        """Runs in the background, so problems are logged instead of raised."""
-        if not self._is_still(auction.NODE_ROLE_LEADER, request.term):
-            return
-        try:
-            response = self._transport.append_entries(
-                peer_id, request, deadline=self._now() + self._rpc_deadline
-            )
-            with self._lock:
-                self._monitor.record_peer_contact(peer_id, self._now())
-                self._require_working_storage(response.term)
-                if response.term > self._term:
-                    self._adopt_term(response.term)
-        except TransportError as error:
-            logger.debug("no heartbeat reply from %s: %s", peer_id, error)
-        except StorageError:
-            logger.exception("could not save state after a heartbeat reply from %s", peer_id)
+    def _send_entries(self, peer_id: str, sender: object) -> None:
+        """Runs in the background, so expected problems are logged instead of raised.
 
-    def _start_applying(self) -> None:
-        """Call this without the lock, after _reserve_applying() returned True."""
+        Sends one message at a time until the follower has the whole log. The first
+        message is sent even without entries, because it is also the heartbeat.
+        """
         try:
-            self._run_in_background(self._apply_committed_entries)
-        except RuntimeError:  # The computer has no thread left; the next message retries.
-            logger.exception("%s could not start applying entries", self._node_id)
-            with self._lock:
-                self._applying = False
+            request = self._next_append(peer_id, sender, heartbeat=True)
+            while request is not None:
+                response = self._transport.append_entries(
+                    peer_id, request, deadline=self._now() + self._rpc_deadline
+                )
+                self._handle_append_response(peer_id, sender, request, response)
+                request = self._next_append(peer_id, sender, heartbeat=False)
+        except TransportError as error:
+            # The follower may or may not have saved the entries, so assume nothing.
+            logger.debug("no reply to entries from %s: %s", peer_id, error)
+        except StorageError:
+            logger.exception("could not use local storage while sending to %s", peer_id)
+        finally:
+            self._release_sender(peer_id, sender)
+
+    def _next_append(
+        self, peer_id: str, sender: object, *, heartbeat: bool
+    ) -> cluster.AppendEntriesRequest | None:
+        """Build the next message just before sending it, or return None to stop."""
+        with self._lock:
+            if self._senders.get(peer_id) is not sender:
+                return None  # Not the leader any more, or leader again in a later term.
+            with self._log_errors_stop_node():
+                progress = self._replication.progress()
+                next_index = self._next_index[peer_id]
+                searching = peer_id in self._searching
+                if not heartbeat and not searching and next_index > progress.last_log_index:
+                    # Release under the same lock, so a new entry cannot be overlooked.
+                    self._release_sender(peer_id, sender)
+                    return None
+                prev_term = self._replication.term_at(next_index - 1)
+                if prev_term is None:
+                    raise StorageError(f"log entry {next_index - 1} is missing")
+                entries = () if searching else self._batch_from(next_index)
+            return cluster.AppendEntriesRequest(
+                term=self._term,
+                leader_id=self._node_id,
+                prev_log_index=next_index - 1,
+                prev_log_term=prev_term,
+                entries=entries,
+                leader_commit=progress.commit_index,
+            )
+
+    def _handle_append_response(
+        self,
+        peer_id: str,
+        sender: object,
+        request: cluster.AppendEntriesRequest,
+        response: cluster.AppendEntriesResponse,
+    ) -> None:
+        with self._lock:
+            self._monitor.record_peer_contact(peer_id, self._now())
+            self._require_working_storage(response.term)
+            if response.term > self._term:
+                self._adopt_term(response.term)
+                return
+            # The lock was free during the call, so this node may have lost leadership.
+            if self._senders.get(peer_id) is not sender:
+                return
+            if response.success:
+                # Only what this request carried is confirmed, not the follower's whole log.
+                confirmed = request.prev_log_index + len(request.entries)
+                self._match_index[peer_id] = max(self._match_index[peer_id], confirmed)
+                self._next_index[peer_id] = self._match_index[peer_id] + 1
+                self._searching.pop(peer_id, None)
+            elif request.prev_log_index > self._match_index[peer_id]:
+                # The logs differ here, so ask about an earlier entry. Doubling the step
+                # finds a match quickly in a long log. Going back too far is harmless,
+                # because the follower keeps entries that it already has.
+                step = max(1, 2 * self._searching.get(peer_id, 0))
+                self._searching[peer_id] = step
+                self._next_index[peer_id] = max(
+                    request.prev_log_index + 1 - step, self._match_index[peer_id] + 1
+                )
+            else:
+                # It confirmed this position before, and every log matches at zero.
+                logger.error("%s refused entry %d, which it had confirmed", peer_id,
+                             request.prev_log_index)
+                self._release_sender(peer_id, sender)  # Do not ask again in a loop.
+
+    def _release_sender(self, peer_id: str, sender: object) -> None:
+        with self._lock:
+            if self._senders.get(peer_id) is sender:
+                del self._senders[peer_id]
+
+    def _start_or_undo(self, task: Task, undo: Task | None = None) -> None:
+        """Start a background task. Call this without the lock, as it may run at once."""
+        try:
+            self._run_in_background(task)
+        except RuntimeError:  # The computer has no thread left. A later call tries again.
+            logger.exception("%s could not start a background task", self._node_id)
+            if undo is not None:
+                undo()
 
     def _apply_committed_entries(self) -> None:
         """Runs in the background until every committed entry is applied.
@@ -410,7 +495,10 @@ class RaftConsensus:
         self._leader_id = self._node_id
         self._next_index = {peer_id: last_index + 1 for peer_id in self._peer_ids}
         self._match_index = {peer_id: 0 for peer_id in self._peer_ids}
-        self._next_heartbeat = -math.inf  # The first heartbeat is due immediately.
+        self._searching = {}
+        self._senders = {}
+        # The first heartbeats are due immediately.
+        self._next_heartbeat = dict.fromkeys(self._peer_ids, -math.inf)
         logger.info("%s became leader for term %d", self._node_id, self._term)
 
     def _candidate_log_is_current(self, request: cluster.RequestVoteRequest) -> bool:
@@ -422,18 +510,25 @@ class RaftConsensus:
             own.last_log_index,
         )
 
-    def _heartbeat_for(self, peer_id: str) -> cluster.AppendEntriesRequest:
-        prev_index = self._next_index[peer_id] - 1
-        prev_term = self._replication.term_at(prev_index)
-        if prev_term is None:
-            raise StorageError(f"log entry {prev_index} is missing")
-        return cluster.AppendEntriesRequest(
-            term=self._term,
-            leader_id=self._node_id,
-            prev_log_index=prev_index,
-            prev_log_term=prev_term,
-            leader_commit=self._replication.progress().commit_index,
-        )
+    def _reserve_senders(self, now: float) -> dict[str, object]:
+        """Followers that are due for a message and are not being sent one already."""
+        senders = {
+            peer_id: object()
+            for peer_id in self._peer_ids
+            if peer_id not in self._senders and now >= self._next_heartbeat[peer_id]
+        }
+        self._senders.update(senders)
+        self._next_heartbeat.update(dict.fromkeys(senders, now + self._heartbeat_interval))
+        return senders
+
+    def _batch_from(self, index: int) -> list[cluster.LogEntry]:
+        batch, size = [], 0
+        for entry in self._replication.entries_from(index, limit=_MAX_BATCH_ENTRIES):
+            size += entry.ByteSize()
+            if batch and size > _MAX_BATCH_BYTES:  # A single large entry is still sent.
+                break
+            batch.append(entry)
+        return batch
 
     def _reserve_applying(self) -> bool:
         """True if the caller must start the worker once it has released the lock."""
@@ -441,6 +536,10 @@ class RaftConsensus:
             return False
         self._applying = True
         return True
+
+    def _release_applying(self) -> None:
+        with self._lock:
+            self._applying = False
 
     def _adopt_term(self, term: int) -> None:
         """Move to a higher term as a follower with no vote and no known leader."""
@@ -451,6 +550,7 @@ class RaftConsensus:
         self._role = auction.NODE_ROLE_FOLLOWER
         self._leader_id = None
         self._votes = set()
+        self._senders = {}  # Workers that still run must stop sending.
 
     def _save_hard_state(self, term: int, voted_for: str | None) -> None:
         """Save to disk first, so memory never claims something a restart would lose."""

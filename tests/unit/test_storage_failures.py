@@ -322,6 +322,8 @@ def test_leader_with_a_missing_entry_stops_leading() -> None:
     nodes.nodes["n1"]._next_index = {"n2": 2, "n3": 2}
     nodes.logs["n1"].lost_index = 1
     resets = count_timer_resets(nodes)
+    nodes.heartbeat("n1")  # Finds the gap while it builds the messages.
+    assert nodes.role("n1") == FOLLOWER
     for _ in range(3):
         with pytest.raises(StorageError):
             nodes.heartbeat("n1")
