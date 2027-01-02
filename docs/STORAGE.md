@@ -1,6 +1,6 @@
 # SQLite storage architecture
 
-This guide describes the storage layer on `feature/replication` after Phase 2A.8. [The implementation](../src/storage.py) and [the shared interfaces](INTERFACES.md) are the primary references.
+This guide describes the storage layer and its role in Phase 2B replication. [The implementation](../src/storage.py) and [the shared interfaces](INTERFACES.md) are the primary references.
 
 ## 1. Storage overview
 
@@ -17,7 +17,7 @@ flowchart LR
     Store -.->|StateMachine.apply with AuctionTransaction| Machine["Production state machine (planned)"]
 ```
 
-The storage transaction can already invoke a `StateMachine`, as the tests do. The [replication facade](../src/replication.py), [production state machine](../src/state_machine.py), and [auction service adapter](../src/auction_service.py) are placeholders on this baseline. See [architecture](ARCHITECTURE.md) and [team responsibilities](TEAM_RESPONSIBILITIES.md) for the target integration.
+The [replication facade](../src/replication.py) is implemented and invokes a `StateMachine` inside the storage transaction. Tests supply scripted callbacks; the [production state machine](../src/state_machine.py) and [auction service adapter](../src/auction_service.py) remain placeholders. See the [integration handover](REPLICATION_HANDOVER.md) for verified behavior and remaining work.
 
 ## 2. Database schema
 
@@ -248,7 +248,7 @@ All methods below are on `SQLiteStorage`. Unless stated otherwise, missing or co
 | `recorded_request(request_id)` | Return applied original `RecordedRequest` or `None` | Nonblank request ID; invalid progress, a broken linked record, or an original index above `last_applied` is an error |
 | `result_at(index)` | Return detached per-index `ClientResult`, or `None` above `last_applied` or for an applied NoOp without a result | Positive index; a missing applied log row or a missing applied mutation result raises `StorageError` |
 
-The public class is not the full `Replication` protocol. For integration, use the scoped log handle for reconciliation and `StateMachine.apply(entry, transaction)` for application. Do not call private row helpers from consensus, RPC handlers, or client code.
+The storage class is not the full `Replication` protocol. Consensus integration should use the replication facade, which owns the scoped log reconciliation and invokes `StateMachine.apply(entry, transaction)` for application. Do not call private row helpers from consensus, RPC handlers, or client code.
 
 ## 14. Experimental verification
 

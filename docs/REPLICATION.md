@@ -157,6 +157,8 @@ The [shared command contract](INTERFACES.md#auction-commands-results-and-retries
 
 ## 12. Tests and verification
 
+See the [Phase 2B integration handover](REPLICATION_HANDOVER.md) for the final local verification, benchmark results, and cross-branch blockers.
+
 [Facade tests](../tests/unit/test_replication.py) exercise match and retry semantics, write rollback, bounded application, reopen/resume, one-facade synchronization, detached reads, and error propagation. [Recovery tests](../tests/integration/test_storage_recovery.py) exercise process exit and restart; [concurrency tests](../tests/integration/test_storage_concurrency.py) exercise SQLite-backed writers and snapshots. [Contract tests](../tests/contracts/test_contracts.py) cover shared types and protobufs. See the [test plan](TEST_PLAN.md) for network scenarios, which are different from component evidence.
 
 From the repository root with the existing Windows virtual environment:
