@@ -147,16 +147,24 @@ def test_failed_follower_reconciliation_rolls_back_and_can_be_retried(
 def test_reopen_preserves_mixed_progress_until_explicit_recovery(tmp_path: Path) -> None:
     path = tmp_path / "mixed.sqlite3"
     entries = mixed_history()
-    storage = seed(path, entries, commit=6)
-    apply_range(storage, ScriptedMachine(scripted_outcome), range(1, 4))
+    storage = SQLiteStorage.create(path)
+    storage.save_hard_state(_HARD_STATE)
+    replication = SQLiteReplication(storage, ScriptedMachine(scripted_outcome))
+    assert replication.reconcile_follower(0, 0, entries, 6) == MergeResult(True, 8)
+    assert replication.progress() == LogProgress(8, 2, 6, 0)
+    assert result_indexes(path) == []
+    replication.apply_committed(2)
+    original = RecordedRequest(entries[0].bid, accepted(entries[0]))
+    rejected = RecordedRequest(entries[1].bid, outcome(entries[1], auction.RESULT_CODE_BID_TOO_LOW))
 
     reopened = SQLiteStorage.open(path)
     assert reopened.entries_from(1, limit=8) == entries
     assert reopened.load_hard_state() == _HARD_STATE
-    assert reopened.progress() == LogProgress(8, 2, 6, 3)
-    assert reopened.auction_snapshot(AUCTION_ID) == AuctionSnapshot(accepted(entries[0]).auction, 3)
+    assert reopened.auction_snapshot(AUCTION_ID) == AuctionSnapshot(accepted(entries[0]).auction, 2)
+    assert reopened.recorded_request("r1") == original
+    assert reopened.recorded_request("r2") == rejected
     assert reopened.recorded_request("r6") is None
-    for index in range(4, 9):
+    for index in range(3, 9):
         assert reopened.result_at(index) is None
 
     invoked = []
@@ -166,19 +174,53 @@ def test_reopen_preserves_mixed_progress_until_explicit_recovery(tmp_path: Path)
         return scripted_outcome(entry, tx)
 
     recovery = ScriptedMachine(observe)
-    apply_range(reopened, recovery, range(4, 7))
-    assert reopened.apply_next_committed(recovery) is None
-    assert invoked == [4, 5, 6]
+    resumed = SQLiteReplication(reopened, recovery)
+    progress = resumed.validated_progress()
+    assert progress == LogProgress(8, 2, 6, 2)
+    assert invoked == []
+    resumed.apply_committed(progress.commit_index)
+    assert invoked == [3, 4, 5, 6]
 
     final = SQLiteStorage.open(path)
-    assert final.progress() == LogProgress(8, 2, 6, 6)
+    replay = SQLiteReplication(final, recovery)
+    progress = replay.validated_progress()
+    assert progress == LogProgress(8, 2, 6, 6)
+    replay.apply_committed(progress.commit_index)
     assert final.load_hard_state() == _HARD_STATE
     assert final.auction_snapshot(AUCTION_ID) == AuctionSnapshot(accepted(entries[5]).auction, 6)
-    assert final.entries_from(7, limit=2) == entries[6:]
+    assert final.entries_from(1, limit=8) == entries
+    assert final.recorded_request("r1") == original
+    assert final.recorded_request("r2") == rejected
+    assert final.result_at(1) == final.result_at(3) == original.result
+    assert final.result_at(2) == rejected.result
+    assert final.result_at(4) == outcome(entries[3], auction.RESULT_CODE_ID_CONFLICT)
+    assert final.result_at(5) is None
+    assert final.result_at(6) == accepted(entries[5])
+    assert final.recorded_request("r6") == RecordedRequest(entries[5].bid, accepted(entries[5]))
     assert final.result_at(7) is None
     assert final.result_at(8) is None
-    assert final.apply_next_committed(recovery) is None
-    assert invoked == [4, 5, 6]
+    assert result_indexes(path) == [1, 2, 3, 4, 6]
+    assert invoked == [3, 4, 5, 6]
+
+
+def test_empty_log_restarts_preserve_vote_without_applying(tmp_path: Path) -> None:
+    path = tmp_path / "empty-recovery.sqlite3"
+    SQLiteStorage.create(path).save_hard_state(_HARD_STATE)
+
+    def unexpected_apply(entry: cluster.LogEntry, tx: AuctionTransaction) -> None:
+        pytest.fail(f"Empty startup passed entry {entry.log_index} to the callback")
+
+    machine = ScriptedMachine(unexpected_apply)
+    for _ in range(2):
+        storage = SQLiteStorage.open(path)
+        replication = SQLiteReplication(storage, machine)
+        assert storage.load_hard_state() == _HARD_STATE
+        progress = replication.validated_progress()
+        assert progress == LogProgress(0, 0, 0, 0)
+        replication.apply_committed(progress.commit_index)
+        assert storage.progress() == progress
+        assert storage.entries_from(1, limit=1) == ()
+        assert result_indexes(path) == []
 
 
 def test_duplicate_and_rejected_outcomes_keep_their_indexes_across_restarts(tmp_path: Path) -> None:
@@ -305,13 +347,17 @@ def test_process_exit_after_log_commit_leaves_entries_unapplied(tmp_path: Path) 
     path = tmp_path / "before-apply.sqlite3"
     run_crash_worker(path, "before-application")
     reopened = SQLiteStorage.open(path)
-    assert reopened.progress() == LogProgress(2, 2, 2, 0)
+    replication = SQLiteReplication(reopened, ScriptedMachine(accept_bid))
+    progress = replication.validated_progress()
+    assert progress == LogProgress(2, 2, 2, 0)
+    assert reopened.load_hard_state() == _HARD_STATE
     assert reopened.entries_from(1, limit=2) == crash_history()
     assert reopened.auction_snapshot(AUCTION_ID) == AuctionSnapshot(None, 0)
     assert reopened.recorded_request("first") is None
     assert result_indexes(path) == []
-    apply_range(reopened, ScriptedMachine(accept_bid), range(1, 3))
+    replication.apply_committed(progress.commit_index)
     assert reopened.progress() == LogProgress(2, 2, 2, 2)
+    assert result_indexes(path) == [1, 2]
 
 
 @pytest.mark.parametrize("checkpoint", [
@@ -324,7 +370,7 @@ def test_process_exit_during_application_does_not_leave_partial_state(
     run_crash_worker(path, checkpoint)
     first, pending = crash_history()
     reopened = SQLiteStorage.open(path)
-    assert reopened.progress() == LogProgress(2, 2, 2, 1)
+    assert reopened.load_hard_state() == _HARD_STATE
     assert reopened.entries_from(1, limit=2) == (first, pending)
     assert reopened.auction_snapshot(AUCTION_ID) == AuctionSnapshot(accepted(first).auction, 1)
     assert reopened.recorded_request("first") == RecordedRequest(first.bid, accepted(first))
@@ -332,9 +378,19 @@ def test_process_exit_during_application_does_not_leave_partial_state(
     assert reopened.result_at(2) is None
     assert result_indexes(path) == [1]
 
-    machine = ScriptedMachine(accept_bid)
-    assert reopened.apply_next_committed(machine) == 2
-    assert reopened.apply_next_committed(machine) is None
+    applied = []
+
+    def apply(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
+        applied.append(entry.log_index)
+        return accept_bid(entry, tx)
+
+    replication = SQLiteReplication(reopened, ScriptedMachine(apply))
+    progress = replication.validated_progress()
+    assert progress == LogProgress(2, 2, 2, 1)
+    assert applied == []
+    replication.apply_committed(progress.commit_index)
+    assert applied == [2]
+    assert reopened.progress() == LogProgress(2, 2, 2, 2)
     assert reopened.auction_snapshot(AUCTION_ID) == AuctionSnapshot(accepted(pending).auction, 2)
     assert reopened.recorded_request("pending") == RecordedRequest(pending.bid, accepted(pending))
     assert reopened.result_at(2) == accepted(pending)
@@ -354,7 +410,8 @@ def test_process_exit_after_application_commit_keeps_result_without_reapplying(t
     def unexpected_apply(entry: cluster.LogEntry, tx: AuctionTransaction) -> None:
         pytest.fail(f"Already applied entry {entry.log_index} reached the callback")
 
-    assert reopened.apply_next_committed(ScriptedMachine(unexpected_apply)) is None
+    replication = SQLiteReplication(reopened, ScriptedMachine(unexpected_apply))
+    replication.apply_committed(replication.validated_progress().commit_index)
     assert result_indexes(path) == [1, 2]
 
 

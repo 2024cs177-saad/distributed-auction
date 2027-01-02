@@ -195,20 +195,24 @@ Raft commitment authorizes application; SQLite `COMMIT` makes one local applicat
 sequenceDiagram
     participant N as Restarted node
     participant S as SQLiteStorage
+    participant R as SQLiteReplication
     N->>S: open the same database path
     S-->>N: Validated database, no automatic replay
-    N->>S: Load hard state and progress
-    S-->>N: Example: tail 8, commit 6, applied 3
-    loop Future recovery orchestration for indexes 4 to 6
-        N->>S: apply_next_committed(state_machine)
-        S-->>N: Return each durably applied index
+    N->>S: load_hard_state()
+    N->>R: validated_progress()
+    R-->>N: Example: tail 8, commit 6, applied 3
+    N->>R: apply_committed(6)
+    loop Indexes 4 through 6
+        R->>S: apply_next_committed(state_machine)
     end
-    Note over N,S: Entries 7 and 8 remain uncommitted
+    Note over N,R: Entries 7 and 8 remain uncommitted
 ```
 
-If the process exits after recording the commit watermark, the log is still available for application. If it exits mid-application, the previous durable auction, request mappings, results and applied index remain visible after reopening. If local application committed before exit, the applied index prevents replay and the original request result can be retrieved even if the reply was lost. Hard state and the uncommitted suffix are not reset by reopening.
+The recommended startup sequence is to obtain exclusive runtime ownership of the node database, reopen the configured path, restore the persisted term and vote, and construct one replication facade with the node's state machine. Use `validated_progress()` to check continuity before replay. Pass its durable `commit_index`, not the tail or a peer's advertised index, to `apply_committed()`. Confirm that `last_applied` reached the startup target before handing the facade to runtime. Keep client traffic gated while validation or replay is incomplete. A caught-up local database alone does not grant authority to serve auction requests.
 
-These cases have been verified with explicit test-driven application. The production startup coordinator still needs to open the database, restore election metadata, and drive application through the persisted commit index.
+If the process exits after recording the commit watermark, the log is still available for application. If a callback or its transaction fails, only that entry's staged changes roll back; reopen or retry from the durable `last_applied + 1`. If local application committed before exit, the applied index prevents replay and the original request result can be retrieved even if the reply was lost. An exact retry at a new committed index uses the original request mapping and outcome rather than performing the mutation again. Hard state and the uncommitted suffix are not reset by reopening.
+
+These cases are verified with explicit replay. Opening a database and constructing the facade do not call the state machine. Structural validation failures are not repaired by replay, and startup validation does not audit every historical outcome. The production startup coordinator still needs to enforce ownership, handle failure, drive replay, and control when the node begins serving.
 
 ## 12. Concurrency
 

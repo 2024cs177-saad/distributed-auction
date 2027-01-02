@@ -122,6 +122,8 @@ An empty batch checks the prefix and progress in a single read snapshot. A misma
 
 If index 3 commits and index 4 fails, the changes from index 3 survive and the staged changes at index 4 roll back. Reopening leaves `last_applied = 3`; a caller can retry from index 4. Construction does not trigger automatic replay.
 
+For [startup recovery](STORAGE.md#11-crash-recovery), reopen the existing database and restore hard state before starting runtime workers. Use the same facade for startup and runtime: read `validated_progress()`, call `apply_committed(progress.commit_index)` with that fixed durable target, then check that application reached it before permitting client traffic. An empty or already applied log needs no callback. A gap, invalid watermark, or application failure must not be treated as successful startup. A restart skips already durable effects, and a later exact request retry uses the persisted original outcome. Startup orchestration and the decision to serve authoritative requests belong to runtime integration.
+
 ## 9. Concurrency and synchronization
 
 The dedicated application lock covers progress validation and the entire application loop on **one facade instance**. Other facade operations do not acquire it. SQLite serializes individual writers, but the storage primitive that selects the next committed entry has no request-specific upper bound. Two facades, two processes, or a direct storage applicator can therefore defeat the bounded-call guarantee even if they share the same database.
