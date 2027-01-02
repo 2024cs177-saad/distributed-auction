@@ -13,7 +13,10 @@ import pytest
 
 from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
-from src.contracts import AuctionSnapshot, AuctionTransaction, HardState, LogProgress, RecordedRequest
+from src.contracts import (
+    AuctionSnapshot, AuctionTransaction, HardState, LogProgress, MergeResult, RecordedRequest, StorageError,
+)
+from src.replication import SQLiteReplication
 from src.storage import SQLiteStorage
 from tests.integration.storage_scenarios import (
     ALICE_UUID, AUCTION_ID, ScriptedMachine, accept_bid, accepted, bid, outcome,
@@ -73,6 +76,72 @@ def result_indexes(path: Path) -> list[int]:
     # Public result_at intentionally hides unapplied rows; check for physical orphans too.
     with closing(sqlite3.connect(path)) as conn:
         return [index for (index,) in conn.execute("SELECT log_index FROM applied_results ORDER BY log_index")]
+
+
+@pytest.mark.parametrize("failure", ["UPDATE", "COMMIT"])
+def test_failed_follower_reconciliation_rolls_back_and_can_be_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    path = tmp_path / "follower-recovery.sqlite3"
+    original = tuple(bid(index, f"r{index}", 60_000 + index) for index in range(1, 4))
+    storage = seed(path, original, commit=1)
+    applied = []
+
+    def apply(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
+        applied.append(entry.log_index)
+        return accept_bid(entry, tx)
+
+    machine = ScriptedMachine(apply)
+    assert storage.apply_next_committed(machine) == 1
+    incoming = bid(2, "replacement", 80_000)
+    incoming.term = 3
+    connect = sqlite3.connect
+    denials = []
+
+    def connect_with_failure(*args, **kwargs) -> sqlite3.Connection:
+        connection = connect(*args, **kwargs)
+        updating_commit = False
+
+        def authorize(action: int, name: str | None, column: str | None, *_: object) -> int:
+            nonlocal updating_commit
+            if action == sqlite3.SQLITE_UPDATE and (name, column) == ("replication_progress", "commit_index"):
+                updating_commit = True
+                if failure == "UPDATE":
+                    denials.append("UPDATE")
+                    return sqlite3.SQLITE_DENY
+            if updating_commit and failure == "COMMIT" and action == sqlite3.SQLITE_TRANSACTION and name == "COMMIT":
+                denials.append("COMMIT")
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        return connection
+
+    repl = SQLiteReplication(storage, machine)
+    with monkeypatch.context() as patched:
+        patched.setattr(sqlite3, "connect", connect_with_failure)
+        with pytest.raises(StorageError, match="not authorized") as caught:
+            repl.reconcile_follower(1, 2, (incoming,), 9)
+    assert isinstance(caught.value.__cause__, sqlite3.Error)
+    assert denials == [failure]
+
+    reopened = SQLiteStorage.open(path)
+    assert reopened.entries_from(1, limit=4) == original
+    assert reopened.progress() == LogProgress(3, 2, 1, 1)
+    assert result_indexes(path) == [1]
+    retry = SQLiteReplication(reopened, machine)
+    assert retry.reconcile_follower(1, 2, (incoming,), 9) == MergeResult(True, 2)
+    durable = SQLiteStorage.open(path)
+    assert durable.entries_from(1, limit=4) == (original[0], incoming)
+    assert durable.progress() == LogProgress(2, 3, 2, 1)
+    assert applied == [1]
+    replay = SQLiteReplication(durable, machine)
+    replay.apply_committed(2)
+    assert replay.reconcile_follower(1, 2, (incoming,), 9) == MergeResult(True, 2)
+    replay.apply_committed(2)
+    assert applied == [1, 2]
+    assert result_indexes(path) == [1, 2]
+    assert durable.result_at(2) == accepted(incoming)
 
 
 def test_reopen_preserves_mixed_progress_until_explicit_recovery(tmp_path: Path) -> None:

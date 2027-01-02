@@ -10,8 +10,9 @@ import pytest
 
 from proto import auction_pb2 as auction
 from proto import cluster_pb2 as cluster
-from src.contracts import AuctionSnapshot, AuctionTransaction, LogProgress, RecordedRequest
-from src.storage import SQLiteStorage
+from src.contracts import AuctionSnapshot, AuctionTransaction, LogProgress, MergeResult, RecordedRequest, StorageError
+from src.replication import SQLiteReplication
+from src.storage import SQLiteStorage, _RaftLog
 from tests.integration.storage_scenarios import (
     AUCTION_ID, ScriptedMachine, accept_bid, accepted, bid,
 )
@@ -194,3 +195,68 @@ def test_commitment_and_application_keep_watermarks_ordered(
     assert storage.entries_from(5, limit=2) == entries[4:]
     assert storage.result_at(5) is None
     assert storage.result_at(6) is None
+
+
+def test_independent_writer_cannot_replace_entries_between_merge_and_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "atomic-follower.sqlite3"
+    storage, entries = seed(path, stored=3, committed=1)
+    competitor = SQLiteStorage.open(path, timeout_seconds=0)
+    repl = SQLiteReplication(storage, ScriptedMachine(accept_bid))
+    incoming = bid(2, "replacement", 80_000)
+    incoming.term = 3
+    competing = bid(2, "competing", 90_000)
+    competing.term = 4
+    advance_commit = _RaftLog.advance_commit
+
+    def attempt_replacement_before_commit(log: _RaftLog, target: int) -> None:
+        assert log.entry_at(2) == incoming  # The reconciliation is staged.
+        with pytest.raises(StorageError) as caught:
+            competitor.replace_suffix(2, (competing,))
+        assert caught.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert competitor.entries_from(1, limit=3) == entries
+        assert competitor.progress() == LogProgress(3, 2, 1, 0)
+        advance_commit(log, target)
+
+    monkeypatch.setattr(_RaftLog, "advance_commit", attempt_replacement_before_commit)
+    assert repl.reconcile_follower(1, 2, (incoming,), 9) == MergeResult(True, 2)
+    with pytest.raises(ValueError, match="committed"):
+        competitor.replace_suffix(2, (competing,))
+    assert competitor.entries_from(1, limit=3) == (entries[0], incoming)
+    assert competitor.progress() == LogProgress(2, 3, 2, 0)
+
+
+def test_satisfied_follower_heartbeat_does_not_wait_for_background_application(tmp_path: Path) -> None:
+    path = tmp_path / "heartbeat-and-apply.sqlite3"
+    _, entries = seed(path, stored=3, committed=1)
+    storage = SQLiteStorage.open(path, timeout_seconds=0)
+    entered = Event()
+    finish = Event()
+    applied = []
+
+    def pause_first(entry: cluster.LogEntry, tx: AuctionTransaction) -> auction.ClientResult:
+        applied.append(entry.log_index)
+        if entry.log_index == 1:
+            entered.set()
+            assert finish.wait(timeout=_WAIT)
+        return accept_bid(entry, tx)
+
+    repl = SQLiteReplication(storage, ScriptedMachine(pause_first))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        application = executor.submit(repl.apply_committed, 1)
+        try:
+            assert entered.wait(timeout=_WAIT)
+            # The leader's higher commit is bounded by this heartbeat's match.
+            assert repl.reconcile_follower(1, 2, (), 3) == MergeResult(True, 1)
+            assert repl.progress() == LogProgress(3, 2, 1, 0)
+        finally:
+            finish.set()
+        application.result(timeout=_WAIT)
+
+    assert repl.reconcile_follower(2, 2, (), 3) == MergeResult(True, 2)
+    assert repl.progress() == LogProgress(3, 2, 2, 1)
+    assert applied == [1]
+    repl.apply_committed(2)
+    assert applied == [1, 2]
+    assert repl.entries_from(1, limit=3) == entries

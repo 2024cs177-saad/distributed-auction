@@ -927,6 +927,14 @@ class SQLiteStorage:
             connection.execute("BEGIN")
             return _RaftLog(connection).matches_prefix(index, term)
 
+    def _matched_prefix_progress(self, index: int, term: int) -> LogProgress | None:
+        """Read progress and check the predecessor in the same snapshot."""
+        with self._connection() as connection, connection:
+            connection.execute("BEGIN")
+            log = _RaftLog(connection)
+            progress = log.progress()
+            return progress if log.matches_prefix(index, term) else None
+
     def entries_from(self, index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]:
         with self._connection() as connection:
             return _RaftLog(connection).entries_from(index, limit=limit)

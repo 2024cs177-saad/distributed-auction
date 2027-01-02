@@ -536,6 +536,121 @@ def test_merge_rechecks_predecessor_using_writer_view(
     assert replication.entries_from(1, limit=3) == (noop(1, 2),)
 
 
+def test_reconcile_follower_bounds_commitment_and_leaves_application_separate(
+    replication: SQLiteReplication,
+) -> None:
+    entries = tuple(noop(index) for index in range(1, 6))
+    assert replication.reconcile_follower(0, 0, (), 9) == MergeResult(True, 0)
+    assert replication.progress() == LogProgress(0, 0, 0, 0)
+    assert replication.reconcile_follower(0, 0, entries[:2], 1) == MergeResult(True, 2)
+    assert replication.progress() == LogProgress(2, 1, 1, 0)
+    assert replication.reconcile_follower(1, 1, entries[1:], 3) == MergeResult(True, 5)
+    assert replication.progress() == LogProgress(5, 1, 3, 0)
+
+    # A short duplicate confirms only its own range and cannot regress commitment.
+    assert replication.reconcile_follower(0, 0, entries[:2], 9) == MergeResult(True, 2)
+    assert replication.reconcile_follower(5, 1, (), 1) == MergeResult(True, 5)
+    assert replication.progress() == LogProgress(5, 1, 3, 0)
+    assert replication.reconcile_follower(2, 1, entries[2:4], 9) == MergeResult(True, 4)
+    assert replication.progress() == LogProgress(5, 1, 4, 0)
+    assert replication.reconcile_follower(5, 1, (), 9) == MergeResult(True, 5)
+    assert replication.progress() == LogProgress(5, 1, 5, 0)
+    assert replication.entries_from(1, limit=6) == entries
+
+
+@pytest.mark.parametrize(("prev_index", "prev_term"), [(3, 2), (4, 1)], ids=["wrong-term", "missing"])
+@pytest.mark.parametrize("batch", [False, True], ids=["heartbeat", "batch"])
+def test_reconcile_follower_mismatch_does_not_write(
+    replication: SQLiteReplication, prev_index: int, prev_term: int, batch: bool,
+) -> None:
+    original = (noop(1), noop(2), noop(3))
+    replication.merge_entries(0, 0, original)
+    entries = (noop(prev_index + 1, 2),) if batch else ()
+    assert replication.reconcile_follower(prev_index, prev_term, entries, 9) == MergeResult(False, None)
+    assert replication.entries_from(1, limit=4) == original
+    assert replication.progress() == LogProgress(3, 1, 0, 0)
+
+
+@pytest.mark.parametrize("entries", [(), (noop(4),)], ids=["heartbeat", "batch"])
+def test_reconcile_follower_rejects_a_gap_before_the_predecessor(
+    replication: SQLiteReplication, path: Path, entries: tuple[cluster.LogEntry, ...],
+) -> None:
+    replication.merge_entries(0, 0, (noop(1), noop(2), noop(3)))
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DELETE FROM raft_log WHERE log_index = 2")
+    with pytest.raises(StorageError, match="Gap in persisted log"):
+        replication.reconcile_follower(3, 1, entries, 9)
+    assert replication.progress() == LogProgress(3, 1, 0, 0)
+
+
+def test_reconcile_follower_replaces_only_uncommitted_conflicts(replication: SQLiteReplication) -> None:
+    original = (noop(1), noop(2), noop(3))
+    replication.merge_entries(0, 0, original)
+    replica_entry = noop(2, 2)
+    replication.advance_commit(1)
+    assert replication.reconcile_follower(1, 1, (replica_entry,), 9) == MergeResult(True, 2)
+    changed = noop(2, 2)
+    changed.logical_clock += 1
+    with pytest.raises(StorageError, match="Different content"):
+        replication.reconcile_follower(1, 1, (changed,), 9)
+    with pytest.raises(StorageError, match="committed log index 2"):
+        replication.reconcile_follower(1, 1, (noop(2, 3),), 9)
+    assert replication.entries_from(1, limit=4) == (original[0], replica_entry)
+    assert replication.progress() == LogProgress(2, 2, 2, 0)
+
+
+@pytest.mark.parametrize("leader_commit", [-1, True, 1.5, "1", _MAX_COUNTER + 1])
+def test_reconcile_follower_rejects_invalid_leader_commit(
+    replication: SQLiteReplication, leader_commit: object,
+) -> None:
+    with pytest.raises(ValueError, match="Leader commit"):
+        replication.reconcile_follower(0, 0, (noop(1),), leader_commit)
+    assert replication.progress() == LogProgress(0, 0, 0, 0)
+
+
+def test_reconcile_follower_validates_batch_before_matching(replication: SQLiteReplication) -> None:
+    with pytest.raises(ValueError, match="Expected sequential log index"):
+        replication.reconcile_follower(2, 1, (noop(4),), 4)
+    assert replication.progress() == LogProgress(0, 0, 0, 0)
+
+
+def test_advancing_heartbeat_rechecks_predecessor_under_writer_lock(
+    replication: SQLiteReplication, storage: SQLiteStorage, path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replication.merge_entries(0, 0, (noop(1), noop(2)))
+    original_writer = storage.log_write_transaction
+    other = SQLiteStorage.open(path, timeout_seconds=0)
+
+    def writer_after_replacement():
+        other.replace_suffix(2, (noop(2, 2),))
+        return original_writer()
+
+    monkeypatch.setattr(storage, "log_write_transaction", writer_after_replacement)
+    assert replication.reconcile_follower(2, 1, (), 2) == MergeResult(False, None)
+    assert replication.entries_from(1, limit=3) == (noop(1), noop(2, 2))
+    assert replication.progress() == LogProgress(2, 2, 0, 0)
+
+
+def test_satisfied_heartbeat_matches_in_the_progress_snapshot(
+    replication: SQLiteReplication, path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replication.merge_entries(0, 0, (noop(1), noop(2)))
+    replication.advance_commit(1)
+    other = SQLiteStorage.open(path, timeout_seconds=0)
+    matches_prefix = _RaftLog.matches_prefix
+
+    def match_after_replacement(log: _RaftLog, index: int, term: int) -> bool:
+        other.replace_suffix(2, (noop(2, 2),))
+        return matches_prefix(log, index, term)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_RaftLog, "matches_prefix", match_after_replacement)
+        assert replication.reconcile_follower(2, 1, (), 1) == MergeResult(True, 2)
+
+    assert replication.reconcile_follower(2, 1, (), 1) == MergeResult(False, None)
+    assert replication.progress() == LogProgress(2, 2, 1, 0)
+
+
 def _seed_application_log(replication: SQLiteReplication, *, committed: int, tail: int) -> None:
     replication.merge_entries(0, 0, tuple(noop(index, 2) for index in range(1, tail + 1)))
     replication.advance_commit(committed)

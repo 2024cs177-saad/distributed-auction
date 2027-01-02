@@ -95,6 +95,10 @@ Examples use `index/term`; assume the auction opens at index 1 and the requested
 | Same prior log, commit 2 | `2/2 Bid 70,000` | `StorageError`; log and watermarks unchanged. |
 | `1/1 Open; 2/1 Bid 60,000; 3/1 Close` | Empty heartbeat | No write; match 1, tail 3. |
 
+`SQLiteReplication.reconcile_follower(prev_index, prev_term, entries, leader_commit)` is a concrete SQLite operation, not yet in the shared protocol. It validates the request and, when it needs a writer, reuses the scoped merge and commit operations in one transaction. A mismatch leaves both log and progress unchanged. A match advances commitment to `max(existing_commit, min(leader_commit, request_match_index))`. A write-path acknowledgement is returned only after the outer commit. If merge, advancement, or COMMIT fails, the log changes and watermark roll back together. A retry can reconcile again; after a successful commit, reopening preserves both the log and watermark. Application remains separate and resumes from durable `last_applied`.
+
+An empty batch checks the prefix and progress in a single read snapshot. A mismatch or a match whose bounded commitment is already satisfied needs no writer. When an empty heartbeat must advance commitment, it ends the read and repeats the match and progress checks under the writer lock. The read-only result certifies that snapshot; it does not reserve the uncommitted suffix.
+
 ## 7. Transaction boundaries
 
 | Operation | SQLite boundary |
@@ -104,6 +108,7 @@ Examples use `index/term`; assume the auction opens at index 1 and the requested
 | Term lookup / entry batch | One statement per call; neither checks historical prefix continuity. |
 | Standalone prefix check | One read transaction for the predecessor and its continuity checks; it cannot authorize a later write. |
 | Local append / merge | A writer transaction per call; suffix deletion and replacement commit together. |
+| Concrete follower reconciliation | A read-only snapshot for an empty mismatch or satisfied heartbeat; otherwise one writer transaction for reconciliation and bounded commitment. |
 | Commit advancement | A separate writer transaction with tail validation and monotonic update. |
 | Ordered application | One writer transaction per entry. Auction changes, request mapping, outcome, and applied watermark commit together where applicable. |
 
@@ -164,6 +169,6 @@ From the repository root with the existing Windows virtual environment:
 
 `result_at()` checks the requested index against the applied watermark in one SQLite snapshot. An absent log row at or below that watermark is an error, even if its outcome row remains. Lookups above the watermark do not check log continuity. Startup continuity validation checks the entire log on reopening, but neither check suspends a running node after detecting corruption.
 
-**Follower commitment.** Use `max(existing_commit, min(leader_commit, request_match_index))`. Separate operations can leave a recoverable durable merge after a failed commit-index write, but need exclusive ownership across the gap. Prefer a team-agreed dedicated atomic follower operation that reuses the scoped merge and advances the bounded watermark before the same writer transaction commits. Keep ordered application separate. Validate leader and term before the operation and send no positive acknowledgement until required persistence has succeeded.
+**Follower commitment.** The concrete `reconcile_follower()` operation is available, but consensus does not use it yet. Coordinate the shared entry point and keep leader and term validation in consensus. Separate calls still require exclusive ownership across the gap. The combined writer prevents substitution between reconciliation and commitment, but it does not fence independent runtime owners or prevent a later authorized replacement of entries that are still uncommitted. Necessary writes can still wait for SQLite; consensus must address the lock duration separately.
 
 **Wiring.** The production state machine, authoritative read barriers, and startup orchestration are separate work. Wire one facade per node, reopen the existing database, restore hard state, and resume application from its durable watermark. Consensus and storage owners must agree on validation, integrity-failure handling, and the follower transaction boundary before claiming distributed correctness.

@@ -27,6 +27,14 @@ def _validate_prefix(index: int, term: int) -> None:
         raise ValueError("Prefix index and term must both be zero for the empty sentinel")
 
 
+def _validate_merge(prev_index: int, prev_term: int, entries: Sequence[cluster.LogEntry]) -> None:
+    _validate_prefix(prev_index, prev_term)
+    if prev_index + len(entries) > _MAX_LOG_COUNTER:
+        raise ValueError("Incoming log indexes exceed the SQLite integer range")
+    # Validate the entire batch, even entries we won't write.
+    _RaftLog._sequential_rows(entries, prev_index + 1, prev_term)
+
+
 def _same_entry_content(stored: cluster.LogEntry, incoming: cluster.LogEntry) -> bool:
     """Compare content at an already matching index and term."""
     command = stored.WhichOneof("command")
@@ -109,13 +117,34 @@ class SQLiteReplication:
         self, prev_index: int, prev_term: int, entries: Sequence[cluster.LogEntry]
     ) -> MergeResult:
         """Durably reconcile a batch without advancing commitment or application."""
-        _validate_prefix(prev_index, prev_term)
-        if prev_index + len(entries) > _MAX_LOG_COUNTER:
-            raise ValueError("Incoming log indexes exceed the SQLite integer range")
-        # Use the same structural checks as storage, even for entries we won't write.
-        _RaftLog._sequential_rows(entries, prev_index + 1, prev_term)
+        _validate_merge(prev_index, prev_term, entries)
         with self._storage.log_write_transaction() as log:
             result = _merge_scoped(log, prev_index, prev_term, entries)
+        return result
+
+    def reconcile_follower(
+        self,
+        prev_index: int,
+        prev_term: int,
+        entries: Sequence[cluster.LogEntry],
+        leader_commit: int,
+    ) -> MergeResult:
+        """Reconcile and commit through the matched bound, without applying entries."""
+        _validate_counter(leader_commit, "Leader commit")
+        _validate_merge(prev_index, prev_term, entries)
+        if not entries:
+            progress = self._storage._matched_prefix_progress(prev_index, prev_term)
+            if progress is None:
+                return MergeResult(False, None)
+            if min(leader_commit, prev_index) <= progress.commit_index:
+                return MergeResult(True, prev_index)
+
+        # Recheck the prefix and progress under the writer lock; a read is not a reservation.
+        with self._storage.log_write_transaction() as log:
+            result = _merge_scoped(log, prev_index, prev_term, entries)
+            if result.matched:
+                assert result.match_index is not None
+                log.advance_commit(min(leader_commit, result.match_index))
         return result
 
     def advance_commit(self, through_index: int) -> None:
