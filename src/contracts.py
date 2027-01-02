@@ -117,6 +117,14 @@ class Replication(Protocol):
     """Durable local log and applied state; consensus decides when to commit."""
 
     def progress(self) -> LogProgress: ...
+    def validated_progress(self) -> LogProgress:
+        """Read one durable snapshot and check continuity through its tail.
+
+        Raise StorageError on detected inconsistency or read failure; do not
+        fall back to unchecked progress.
+        """
+        ...
+
     def term_at(self, index: int) -> int | None: ...
     def entries_from(self, index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]: ...
     def append_local(self, entry: cluster.LogEntry) -> None: ...
@@ -124,6 +132,21 @@ class Replication(Protocol):
     def merge_entries(
         self, prev_index: int, prev_term: int, entries: Sequence[cluster.LogEntry]
     ) -> MergeResult: ...
+    def reconcile_follower(
+        self,
+        prev_index: int,
+        prev_term: int,
+        entries: Sequence[cluster.LogEntry],
+        leader_commit: int,
+    ) -> MergeResult:
+        """Validate and reconcile; on a match, atomically advance bounded commitment.
+
+        Use max(existing_commit, min(leader_commit, request_match_index)).
+        A mismatch does not write. A satisfied empty heartbeat stays read-only.
+        Return a positive match only after required persistence; never apply entries.
+        """
+        ...
+
     def advance_commit(self, through_index: int) -> None: ...
     def apply_committed(self, through_index: int) -> None: ...
     def result_at(self, index: int) -> auction.ClientResult | None: ...

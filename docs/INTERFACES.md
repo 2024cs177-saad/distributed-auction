@@ -106,12 +106,14 @@ Role/term transitions and changing replication progress are serialized; conditio
 
 | Signature | Behavior |
 | --- | --- |
-| `progress() -> LogProgress` | Atomic read of last index/term, durable commit and applied indexes. For an empty log all four are zero. |
+| `progress() -> LogProgress` | Atomic read of last index/term, durable commit and applied indexes, without a continuity scan. For an empty log all four are zero. |
+| `validated_progress() -> LogProgress` | Read those values and check index continuity through the observed tail in the same snapshot. Raise `StorageError` on detected inconsistency or read failure; never fall back to ordinary progress. |
 | `term_at(index: int) -> int \| None` | Zero for sentinel index 0, `None` for a positive index beyond tail, otherwise stored term. |
 | `entries_from(index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]` | Detached contiguous batch at or after start, capped by positive limit; positive index beyond tail returns empty. |
 | `append_local(entry: cluster.LogEntry) -> None` | Durably append exactly at next index; malformed entries, missing command, or non-tail position are errors. Caller reserves index under consensus serialization. |
 | `matches_prefix(index: int, term: int) -> bool` | Check sentinel or stored index/term. Missing/mismatching prefix is false. Does not reserve the prefix for later writes. |
 | `merge_entries(prev_index: int, prev_term: int, entries: Sequence[cluster.LogEntry]) -> MergeResult` | In one durable transaction recheck prefix, verify valid contiguous entries, skip exact duplicates, and replace only a conflicting uncommitted suffix. Mismatched prefix returns `(False, None)`; success returns `(True, prev_index + len(entries))`. Heartbeats never truncate, and repeated matching batches do not delete later entries. Fail on committed conflicts or same-term/index with different content. |
+| `reconcile_follower(prev_index: int, prev_term: int, entries: Sequence[cluster.LogEntry], leader_commit: int) -> MergeResult` | Apply the same reconciliation rules. A mismatch leaves log and commit unchanged. On a match, atomically persist any log changes and advance commitment to `max(existing_commit, min(leader_commit, request_match_index))`. A satisfied empty heartbeat stays read-only. Return success only after required persistence; never apply entries. |
 | `advance_commit(through_index: int) -> None` | Persist new watermark only when higher and within the log. Lower/equal requests are no-ops; beyond tail fails. Caller supplies an index justified by consensus. |
 | `apply_committed(through_index: int) -> None` | Apply unapplied entries in increasing order through the requested durable index. Repeat/lower calls are no-ops; beyond commit fails. Resume through the persisted watermark on restart. |
 | `result_at(index: int) -> auction.ClientResult \| None` | Detached applied mutation result for that index; absent for no-op, unapplied or missing entry. |
@@ -119,6 +121,8 @@ Role/term transitions and changing replication progress are serialized; conditio
 | `recorded_request(request_id: str) -> RecordedRequest \| None` | Local durable first outcome and typed command for the ID, or absence. Not an authority shortcut for an isolated replica. |
 
 Negative or invalid indexes and malformed inputs raise `ValueError`; index 0 is legal only for a sentinel, progress watermark, or predecessor (not a stored entry, slice start or result index). Operational persistence faults or log invariants violated in storage raise `StorageError`; do not mask errors as missing records. Application serializes with other application calls; each entry's auction updates, dedup record, per-index outcome and applied position commit together, or all roll back. An earlier entry may be durable when a later entry fails, making replay safe.
+
+**Consensus adoption is pending.** Before campaigning and again before leader promotion, consensus must use `validated_progress()` under serialized node ownership. Consensus still validates the leader and term before calling `reconcile_follower()`. Its `MergeResult.match_index` is the prefix confirmed by that request, not the durable commit index. After a match, read durable `progress()` separately and schedule background application if `commit_index > last_applied`, even if the request did not advance commitment. If that read fails, report the storage error without acknowledging that request; reconciliation may already be durable and retry or recovery must still discover unapplied work. Use one consensus and application owner per database. Leader-side quorum commitment still uses standalone `advance_commit()`.
 
 ### AuctionTransaction and StateMachine — Saad; called by replication and its state machine
 

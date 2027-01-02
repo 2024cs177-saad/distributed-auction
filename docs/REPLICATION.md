@@ -2,7 +2,7 @@
 
 ## 1. Purpose and ownership
 
-[SQLiteReplication](../src/replication.py) implements the eleven methods of the [Replication protocol](../src/contracts.py). Inject a validated [SQLiteStorage](../src/storage.py) and a [StateMachine](../src/contracts.py). The facade does not open or create a database, replay on construction, send RPCs, elect a leader, calculate a quorum, or implement auction rules.
+[SQLiteReplication](../src/replication.py) implements the [Replication protocol](../src/contracts.py). Inject a validated [SQLiteStorage](../src/storage.py) and a [StateMachine](../src/contracts.py). The facade does not open or create a database, replay on construction, send RPCs, elect a leader, calculate a quorum, or implement auction rules.
 
 Saad owns local reconciliation, application, and reads. Storage owns SQLite transactions and durable invariants. The state machine stages deterministic auction decisions through the supplied `AuctionTransaction`. Zayyan owns consensus decisions, peer coordination, and node wiring; the consensus caller authorizes commitment. See [team responsibilities](TEAM_RESPONSIBILITIES.md) and [SQLite storage architecture](STORAGE.md).
 
@@ -43,11 +43,13 @@ Signatures omit `self`. `cluster` and `auction` are the generated protobuf modul
 | Signature | Behavior and guarantees |
 | --- | --- |
 | `progress() -> LogProgress` | Read tail index and term, commit, and applied watermarks from one snapshot without scanning for gaps; invalid persisted progress fails. |
+| `validated_progress() -> LogProgress` | Also verify index continuity through the observed tail in that snapshot. Propagate `StorageError` without falling back to `progress()`. |
 | `term_at(index: int) -> int \| None` | Nonnegative index. Return zero at the sentinel, the stored term at a real entry, or `None` for an absent row. This point lookup is not a continuity check. |
 | `entries_from(index: int, *, limit: int) -> tuple[cluster.LogEntry, ...]` | Positive start and limit. Return detached, ordered entries up to the limit, or empty beyond the tail; fail on a detected gap or invalid decoded entry. |
 | `append_local(entry: cluster.LogEntry) -> None` | Validate the entry and append at exactly the next index with a nondecreasing term. Return after durable commit; do not advance either watermark. |
 | `matches_prefix(index: int, term: int) -> bool` | Match the empty sentinel or a predecessor with the requested term and a contiguous index prefix. Return false on ordinary absence or mismatch; raise on detected corruption. Makes no reservation. |
 | `merge_entries(prev_index: int, prev_term: int, entries: Sequence[cluster.LogEntry]) -> MergeResult` | Validate the entire batch, then reconcile in one writer transaction. Return a negative match without writes for a valid mismatching predecessor; return a positive match only after commit. Never changes commitment or application. |
+| `reconcile_follower(prev_index: int, prev_term: int, entries: Sequence[cluster.LogEntry], leader_commit: int) -> MergeResult` | Reconcile and advance bounded commitment atomically when a write is needed. A satisfied empty heartbeat is read-only. Return the request match, not the commit watermark; never apply entries. |
 | `advance_commit(through_index: int) -> None` | Accept a nonnegative, consensus-authorized target within the tail. Persist increases; valid lower or equal targets are no-ops. Does not apply entries. |
 | `apply_committed(through_index: int) -> None` | Accept a nonnegative target at or below durable commitment. Apply through that target in order, one transaction per entry; lower or equal targets are no-ops. Earlier commits survive a later failure. |
 | `result_at(index: int) -> auction.ClientResult \| None` | Positive index. Read a detached applied outcome, or `None` above `last_applied` or for an applied NoOp without a result. A missing applied log row or missing applied mutation result raises `StorageError`; retries keep their original outcome index. |
@@ -75,7 +77,7 @@ Finding the requested term at index N does not prove that rows 1 through N all e
 
 The standalone check uses one read snapshot and can become stale immediately. Reconciliation repeats the check in its writer transaction. A gap beyond the requested range is not certified by either operation.
 
-`SQLiteReplication.validated_progress()` is a concrete facade method, not part of the shared protocol. It returns the same `LogProgress` as a healthy ordinary read, but counts indexes through the observed tail within the same storage snapshot. It propagates `StorageError` without falling back to `progress()`. The count is linear in the rows visited, skips an empty log, and does not decode payloads or check historical terms or application records. Consensus integration is separate: use the checked read before campaigning and again before promotion under serialized node ownership. The snapshot is not a reservation and does not replace reconciliation's bounded prefix check.
+`validated_progress()` returns the same `LogProgress` as a healthy ordinary read, but SQLite counts indexes through the observed tail within the same storage snapshot. The count is linear in the rows visited, skips an empty log, and does not decode payloads or check historical terms or application records. Consensus adoption is pending: use the checked read before campaigning and again before promotion under serialized node ownership. The snapshot is not a reservation and does not replace reconciliation's bounded prefix check.
 
 ## 6. Atomic follower log reconciliation
 
@@ -95,7 +97,7 @@ Examples use `index/term`; assume the auction opens at index 1 and the requested
 | Same prior log, commit 2 | `2/2 Bid 70,000` | `StorageError`; log and watermarks unchanged. |
 | `1/1 Open; 2/1 Bid 60,000; 3/1 Close` | Empty heartbeat | No write; match 1, tail 3. |
 
-`SQLiteReplication.reconcile_follower(prev_index, prev_term, entries, leader_commit)` is a concrete SQLite operation, not yet in the shared protocol. It validates the request and, when it needs a writer, reuses the scoped merge and commit operations in one transaction. A mismatch leaves both log and progress unchanged. A match advances commitment to `max(existing_commit, min(leader_commit, request_match_index))`. A write-path acknowledgement is returned only after the outer commit. If merge, advancement, or COMMIT fails, the log changes and watermark roll back together. A retry can reconcile again; after a successful commit, reopening preserves both the log and watermark. Application remains separate and resumes from durable `last_applied`.
+`reconcile_follower()` validates the request and, when it needs a writer, reuses the scoped merge and commit operations in one transaction. A mismatch leaves both log and progress unchanged. A match advances commitment to `max(existing_commit, min(leader_commit, request_match_index))`. A write-path acknowledgement is returned only after the outer commit. If merge, advancement, or COMMIT fails, the log changes and watermark roll back together. A retry can reconcile again; after a successful commit, reopening preserves both the log and watermark. Application remains separate and resumes from durable `last_applied`.
 
 An empty batch checks the prefix and progress in a single read snapshot. A mismatch or a match whose bounded commitment is already satisfied needs no writer. When an empty heartbeat must advance commitment, it ends the read and repeats the match and progress checks under the writer lock. The read-only result certifies that snapshot; it does not reserve the uncommitted suffix.
 
@@ -108,7 +110,7 @@ An empty batch checks the prefix and progress in a single read snapshot. A misma
 | Term lookup / entry batch | One statement per call; neither checks historical prefix continuity. |
 | Standalone prefix check | One read transaction for the predecessor and its continuity checks; it cannot authorize a later write. |
 | Local append / merge | A writer transaction per call; suffix deletion and replacement commit together. |
-| Concrete follower reconciliation | A read-only snapshot for an empty mismatch or satisfied heartbeat; otherwise one writer transaction for reconciliation and bounded commitment. |
+| Follower reconciliation | A read-only snapshot for an empty mismatch or satisfied heartbeat; otherwise one writer transaction for reconciliation and bounded commitment. |
 | Commit advancement | A separate writer transaction with tail validation and monotonic update. |
 | Ordered application | One writer transaction per entry. Auction changes, request mapping, outcome, and applied watermark commit together where applicable. |
 
@@ -169,6 +171,8 @@ From the repository root with the existing Windows virtual environment:
 
 `result_at()` checks the requested index against the applied watermark in one SQLite snapshot. An absent log row at or below that watermark is an error, even if its outcome row remains. Lookups above the watermark do not check log continuity. Startup continuity validation checks the entire log on reopening, but neither check suspends a running node after detecting corruption.
 
-**Follower commitment.** The concrete `reconcile_follower()` operation is available, but consensus does not use it yet. Coordinate the shared entry point and keep leader and term validation in consensus. Separate calls still require exclusive ownership across the gap. The combined writer prevents substitution between reconciliation and commitment, but it does not fence independent runtime owners or prevent a later authorized replacement of entries that are still uncommitted. Necessary writes can still wait for SQLite; consensus must address the lock duration separately.
+**Follower commitment and scheduling.** Consensus does not use the shared `reconcile_follower()` operation yet. Keep leader and term validation in consensus. Use `MergeResult.match_index` for the reply, then use separate durable `progress()` for application scheduling: reserve a worker when `commit_index > last_applied`, including backlog from earlier requests. Do not derive the worker target from the match index. If the progress read fails, fail the RPC with a storage error; the successful reconciliation is not rolled back. Retransmission or recovery can discover the durable backlog. Leader-side quorum commitment continues to use standalone `advance_commit()`.
+
+Separate merge and commit calls still require exclusive ownership across the gap. The combined writer prevents substitution between reconciliation and commitment, but it does not fence independent runtime owners or prevent a later authorized replacement of entries that are still uncommitted. Necessary writes can still wait for SQLite; consensus must address the lock duration separately.
 
 **Wiring.** The production state machine, authoritative read barriers, and startup orchestration are separate work. Wire one facade per node, reopen the existing database, restore hard state, and resume application from its durable watermark. Consensus and storage owners must agree on validation, integrity-failure handling, and the follower transaction boundary before claiming distributed correctness.

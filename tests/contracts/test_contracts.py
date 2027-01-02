@@ -1,13 +1,15 @@
 """Phase 1 wire, Python, configuration and connectivity contract checks."""
 
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
+from inspect import Parameter, signature
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import get_type_hints
+from typing import get_args, get_origin, get_type_hints
 
 import grpc
 import pytest
@@ -17,6 +19,7 @@ from proto import auction_pb2_grpc as auction_grpc
 from proto import cluster_pb2 as cluster
 from proto import cluster_pb2_grpc as cluster_grpc
 from src import contracts
+from src.replication import SQLiteReplication
 
 ROOT = Path(__file__).resolve().parents[2]
 ALICE_UUID = "3bb96a2e-7f74-4d00-9d5e-d783500016b7"
@@ -71,6 +74,47 @@ def test_python_contracts_and_module_imports() -> None:
         for module in sorted((ROOT / package).glob("*.py")):
             if module.stem != "__init__":
                 import_module(f"{package}.{module.stem}")
+
+
+def _annotation_shape(annotation: object) -> tuple:
+    """Treat typing aliases and their collections.abc equivalents alike."""
+    return get_origin(annotation) or annotation, tuple(map(_annotation_shape, get_args(annotation)))
+
+
+def test_replication_protocol_signatures_match_sqlite() -> None:
+    merge_parameters = (("prev_index", int), ("prev_term", int), ("entries", Sequence[cluster.LogEntry]))
+    none_type = type(None)
+    expected = {
+        "progress": ((), contracts.LogProgress),
+        "validated_progress": ((), contracts.LogProgress),
+        "term_at": ((("index", int),), int | None),
+        "entries_from": ((("index", int), ("limit", int)), tuple[cluster.LogEntry, ...]),
+        "append_local": ((("entry", cluster.LogEntry),), none_type),
+        "matches_prefix": ((("index", int), ("term", int)), bool),
+        "merge_entries": (merge_parameters, contracts.MergeResult),
+        "reconcile_follower": (merge_parameters + (("leader_commit", int),), contracts.MergeResult),
+        "advance_commit": ((("through_index", int),), none_type),
+        "apply_committed": ((("through_index", int),), none_type),
+        "result_at": ((("index", int),), auction.ClientResult | None),
+        "auction_snapshot": ((("auction_id", str),), contracts.AuctionSnapshot),
+        "recorded_request": ((("request_id", str),), contracts.RecordedRequest | None),
+    }
+    assert {name for name in vars(contracts.Replication) if not name.startswith("_")} == expected.keys()
+
+    for implementation in (contracts.Replication, SQLiteReplication):
+        for name, (arguments, return_type) in expected.items():
+            method = getattr(implementation, name)
+            parameters = signature(method).parameters
+            label = f"{implementation.__name__}.{name}"
+            assert tuple(parameters) == ("self", *(argument for argument, _ in arguments)), label
+            assert parameters["self"].kind == Parameter.POSITIONAL_OR_KEYWORD, label
+            assert all(parameter.default is Parameter.empty for parameter in parameters.values()), label
+            hints = get_type_hints(method)
+            for argument, annotation in arguments:
+                kind = Parameter.KEYWORD_ONLY if argument == "limit" else Parameter.POSITIONAL_OR_KEYWORD
+                assert parameters[argument].kind == kind, label
+                assert _annotation_shape(hints[argument]) == _annotation_shape(annotation), label
+            assert _annotation_shape(hints["return"]) == _annotation_shape(return_type), label
 
 
 @pytest.mark.parametrize(
